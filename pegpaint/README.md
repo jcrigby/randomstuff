@@ -58,11 +58,6 @@ so the result is never worse than the defaults on the training set.
   other hole in the pass. The pass is then split into one sub-pass per size.
 - `--sectors`: pick one hole per grid cell (kept wholly inside the cell) instead of
   greedy packing, so holes cannot intersect by construction.
-- `--compact`: afterwards drop pegs completely hidden under later ones and pull pegs
-  forward into earlier passes of the same colour and size where order allows. The
-  picture is unchanged.
-
-`compare.py --image a.png --image demo` scores the variants with the fitness function.
 - `--dt`: start with a distance-transform fill. Each pixel is snapped to its best
   palette colour; within a colour's region the distance transform gives the largest
   circle that fits at each point, so pegs are placed only where they fit, largest
@@ -70,3 +65,16 @@ so the result is never worse than the defaults on the training set.
 
 `evolve.py` accepts `--dt`, `--refine`, `--sectors`, `--compact` to tune the genes
 for that mode, and `--start genes.json` to continue from an earlier result.
+
+## Wasted pegs
+
+Two things keep pegs from being laid only to be covered again:
+
+- the `best_frac` gene: a colour is only placed where it earns nearly as much as the
+  best colour would there, instead of anywhere it merely beats what is showing
+- a clean-up after planning (skip with `--no-compact`): pegs completely covered by
+  later ones, and pegs whose still-visible sliver earns less than a peg must earn to
+  be placed (`prune` gene), are removed; the remaining pegs are pulled forward into
+  earlier passes of the same colour and size where order allows
+
+The run summary reports how many pegs end fully hidden or under a quarter showing.

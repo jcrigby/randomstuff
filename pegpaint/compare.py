@@ -11,13 +11,10 @@ from evolve import load
 
 VARIANTS = {
     "baseline": {},
+    "no-cleanup": dict(compact=False),
     "refine": dict(refine=True),
     "sectors": dict(sectors=True),
-    "compact": dict(compact=True),
     "dt": dict(dt=True),
-    "dt+compact": dict(dt=True, compact=True),
-    "refine+compact": dict(refine=True, compact=True),
-    "sectors+compact": dict(sectors=True, compact=True),
 }
 
 

@@ -49,6 +49,10 @@ DEFAULT_GENES = {
     "size_curve": 1.0,    # spacing of peg sizes between max and min
     "rounds": 1,          # times to sweep large->small through the sizes
     "round_decay": 0.6,   # threshold multiplier for each later round
+    "prune": 1.0,         # clean-up removes a peg whose visible part earns less than this
+                          # multiple of what a peg must earn to be placed
+    "best_frac": 0.9,     # a peg's colour must earn at least this fraction of what the
+                          # best colour would earn at that spot (0 = any colour that helps)
     # Used only by the distance-transform fill (--dt):
     "dt_overhang": 0.15,  # fraction of its radius a peg may poke out of its colour region
     "dt_min_new": 0.3,    # fraction of a peg's area that must be newly covered
@@ -73,7 +77,7 @@ class Config:
     refine: bool = False        # nudge each hole's position and size after picking it
     sectors: bool = False       # pick one hole per grid cell instead of greedy packing
     sector_scale: float = 1.25  # grid cell side, in peg diameters
-    compact: bool = False       # afterwards drop hidden pegs and merge passes
+    compact: bool = True        # afterwards prune pegs that barely show and merge passes
     dt: bool = False            # start with a distance-transform fill of each colour region
     genes: dict = field(default_factory=lambda: dict(DEFAULT_GENES))
 
@@ -299,13 +303,40 @@ def simulate(passes, target_rgb, cfg):
     return canvas
 
 
-def compact(passes, shape, cfg):
-    """Same picture, fewer pegs and passes.
+def visible_fractions(passes, shape, cfg):
+    """For every peg, in order, the fraction of it still showing at the end
+    (counting only the part inside the picture, not the trim margin)."""
+    top = np.full(shape[:2], -1, np.int32)
+    inside = edge_weight(shape, cfg) > 0
+    spots, i = [], 0
+    for p in passes:
+        xy, r = to_px(p, cfg)
+        kern = disc(r)
+        k = kern.shape[0] // 2
+        for x, y in xy:
+            sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
+            top[sl][kern] = i
+            spots.append((sl, kern))
+            i += 1
+    out = np.zeros(i)
+    for j, (sl, kern) in enumerate(spots):
+        area = (kern & inside[sl]).sum()
+        out[j] = ((top[sl] == j) & kern & inside[sl]).sum() / area if area else 0.0
+    return out
 
-    Drops pegs that end up completely hidden under later ones, then regroups
-    the rest into fewer one-colour one-size passes where it can. The picture is
-    unchanged as long as, wherever two pegs of different colours overlap, the
-    later one stays later; pegs in a pass must still not intersect.
+
+def compact(passes, target_rgb, cfg, worth):
+    """Fewer pegs and passes for (nearly) the same picture.
+
+    First prunes pegs that are not pulling their weight: for each peg, look
+    at the part of it still showing at the end and at what would show there
+    if it were left out. If leaving it out costs less error than a peg of its
+    size must earn to be placed (worth[dia]), it goes. That removes pegs
+    completely covered by later ones and pegs with only a sliver left showing.
+
+    Then regroups the rest into fewer one-colour one-size passes where it can.
+    Wherever two pegs of different colours overlap the later one stays later;
+    pegs in a pass must still not intersect.
     """
     xs, ys, rs, cols, dias, slots = [], [], [], [], [], []
     kinds = [(p.color, p.dia) for p in passes]
@@ -315,13 +346,45 @@ def compact(passes, shape, cfg):
             xs.append(x); ys.append(y); rs.append(r); cols.append(p.color); dias.append(p.dia)
             slots.append(s)
     n = len(xs)
-    top = np.full(shape[:2], -1, np.int32)            # which peg shows at each pixel
+    names = list(cfg.palette)
+    err_c, err_bare = error_maps(target_rgb, cfg)
+    stack = np.stack([err_c[c] for c in names] + [err_bare])     # last layer = bare wood
+    cidx = np.array([names.index(c) for c in cols] + [len(names)])   # [-1] -> wood
+    need = np.array([worth[d] for d in dias])
+    spots = []
     for i in range(n):
         kern = disc(rs[i])
         k = kern.shape[0] // 2
-        top[ys[i] - k:ys[i] + k + 1, xs[i] - k:xs[i] + k + 1][kern] = i
-    keep = np.unique(top)
-    keep = keep[keep >= 0]
+        spots.append(((slice(ys[i] - k, ys[i] + k + 1), slice(xs[i] - k, xs[i] + k + 1)), kern))
+    alive = np.ones(n, bool)
+    for _ in range(8):
+        top = np.full(target_rgb.shape[:2], -1, np.int32)     # peg showing at each pixel
+        under = np.full(target_rgb.shape[:2], -1, np.int32)   # peg that would show without it
+        for i in np.nonzero(alive)[0]:
+            sl, kern = spots[i]
+            t, u = top[sl], under[sl]
+            u[kern] = t[kern]
+            t[kern] = i
+        gain = (np.take_along_axis(stack, cidx[under][None], 0)[0]
+                - np.take_along_axis(stack, cidx[top][None], 0)[0])
+        shown = top >= 0
+        earns = np.bincount(top[shown], weights=gain[shown], minlength=n)
+        gone, guard = set(), set()
+        for i in np.argsort(earns):
+            if earns[i] > need[i]:
+                break
+            if not alive[i] or i in guard:
+                continue
+            sl, kern = spots[i]
+            below = set(np.unique(under[sl][(top[sl] == i) & kern]).tolist())
+            if below & gone:      # what is under it is changing this round; look again next round
+                continue
+            alive[i] = False
+            gone.add(int(i))
+            guard |= below
+        if not gone:
+            break
+    keep = np.nonzero(alive)[0]
     x, y, r = (np.array(v, np.float32)[keep] for v in (xs, ys, rs))
     col = [cols[i] for i in keep]
     dia = [dias[i] for i in keep]
@@ -458,9 +521,17 @@ def plan(target_rgb, cfg, log=print):
                 noise = (1 + g["jitter"] * rng.standard_normal((h, w)).astype(np.float32)
                          if g["jitter"] else 1)
                 best = None
+                gms = {n: gain_map(n, s) for n in names}
+                if g["best_frac"] > 0:
+                    # Do not lay a colour that is merely better than what is there
+                    # when another colour is the right one: it would only be
+                    # drilled out and covered again later.
+                    floor = g["best_frac"] * np.maximum.reduce(list(gms.values()))
                 for n in names:
-                    gm = gain_map(n, s)
+                    gm = gms[n]
                     score = gm / s["area"] * noise    # mean gain over the disc
+                    if g["best_frac"] > 0:
+                        score = np.where(gm >= floor, score, 0)
                     if cfg.sectors:
                         holes = choose_sectors(score, thr[si], s["r"], gap_px, cfg.sector_scale, rng)
                     else:
@@ -487,7 +558,9 @@ def plan(target_rgb, cfg, log=print):
                     apply(n, s, holes)
     if cfg.compact and passes:
         before = len(passes), sum(len(p.holes) for p in passes)
-        passes = compact(passes, target_rgb.shape, cfg)
+        worth = {q["dia"]: g["prune"] * base_thresh * (q["r"] / r_max) ** g["size_exp"] * q["area"]
+                 for q in sz}
+        passes = compact(passes, target_rgb, cfg, worth)
         canvas = simulate(passes, target_rgb, cfg)
         log(f"compacted {before[0]} passes / {before[1]} pegs -> "
             f"{len(passes)} passes / {sum(len(p.holes) for p in passes)} pegs")
@@ -787,8 +860,8 @@ def main():
                     help="pick one hole per grid cell instead of greedy packing")
     ap.add_argument("--dt", action="store_true",
                     help="start with a distance-transform fill of each colour region")
-    ap.add_argument("--compact", action="store_true",
-                    help="afterwards drop hidden pegs and merge passes (same picture)")
+    ap.add_argument("--no-compact", action="store_true",
+                    help="skip the clean-up that prunes barely visible pegs and merges passes")
     ap.add_argument("--seed", type=int, default=d.seed)
     ap.add_argument("--seconds", type=float, default=45, help="approximate video length")
     ap.add_argument("--fps", type=int, default=30)
@@ -802,7 +875,7 @@ def main():
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
                  gap=a.gap, max_passes=a.max_passes, seed=a.seed,
-                 refine=a.refine, sectors=a.sectors, compact=a.compact, dt=a.dt)
+                 refine=a.refine, sectors=a.sectors, compact=not a.no_compact, dt=a.dt)
     cfg.edge_margin = a.max_dia / 2 if a.edge_margin is None else max(a.edge_margin, 0)
     if a.genes:
         loaded = json.load(open(a.genes))
@@ -828,6 +901,9 @@ def main():
     if not passes:
         sys.exit("no pegs planned - try a higher --density")
     f, e, hrs = fitness(target, canvas, passes, cfg)
+    vis = visible_fractions(passes, target.shape, cfg)
+    print(f"pegs fully hidden at the end: {(vis == 0).sum()}, under a quarter showing: "
+          f"{(vis < 0.25).sum()}, of {len(vis)}")
     print(f"{len(passes)} passes, {sum(len(p.holes) for p in passes)} pegs, "
           f"perceived error {e * 100:.2f}%, machine time {hrs:.1f} h, fitness {f * 100:.2f}")
 
