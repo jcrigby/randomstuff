@@ -128,7 +128,7 @@ def main():
     ap.add_argument("--sec-per-pass", type=float, default=60.0)
     ap.add_argument("--error-per-hour", type=float, default=0.001,
                     help="perceived error one machine hour is worth (0.001 = 0.1 %% point)")
-    for k in ("density", "min_dia", "max_dia", "board_width", "px_per_mm", "gap"):
+    for k in ("density", "min_dia", "max_dia", "board_width", "px_per_mm", "gap", "edge_margin"):
         ap.add_argument("--" + k.replace("_", "-"), type=float, default=getattr(P.Config(), k))
     ap.add_argument("--sizes", type=int, default=P.Config().n_sizes)
     ap.add_argument("--max-passes", type=int, default=200)
@@ -138,7 +138,7 @@ def main():
     a = ap.parse_args()
 
     base = dict(density=a.density, n_sizes=a.sizes, min_dia=a.min_dia, max_dia=a.max_dia,
-                board_width=a.board_width, px_per_mm=a.px_per_mm, gap=a.gap,
+                board_width=a.board_width, px_per_mm=a.px_per_mm, gap=a.gap, edge_margin=a.edge_margin,
                 max_passes=a.max_passes, seed=a.seed,
                 dt=a.dt, refine=a.refine, sectors=a.sectors, compact=a.compact)
     opts = dict(sec_per_peg=a.sec_per_peg, sec_per_pass=a.sec_per_pass,

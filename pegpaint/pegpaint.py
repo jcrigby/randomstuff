@@ -66,6 +66,7 @@ class Config:
     board_width: float = 600.0  # mm
     px_per_mm: float = 1.0      # simulation resolution
     gap: float = 0.5            # mm of wood left between holes of one pass
+    edge_margin: float = 10.0   # mm strip along the board's outer edge that need not match
     max_passes: int = 80
     max_passes_per_size: int = 30
     seed: int = 1
@@ -238,11 +239,26 @@ def refine(holes, si, sz, gmaps, thr_sum, gap_px):
     return groups
 
 
+def edge_weight(shape, cfg):
+    """1 inside the board, 0 in the outer strip whose colour does not matter.
+
+    Pegs must stay on the board, so only tiny ones can reach into the scallops
+    left along its edge. Not scoring that strip stops the planner spending
+    pegs to match the outer edge exactly.
+    """
+    wgt = np.ones(shape[:2], np.float32)
+    m = int(round(cfg.edge_margin * cfg.px_per_mm))
+    if m > 0 and 2 * m < min(shape[:2]):
+        wgt[:m], wgt[-m:], wgt[:, :m], wgt[:, -m:] = 0, 0, 0, 0
+    return wgt
+
+
 def error_maps(target_rgb, cfg):
     """Per-pixel squared OKLab error under each palette colour, and bare."""
     tgt = oklab(target_rgb)
-    err_c = {n: ((tgt - oklab(hex_rgb(c))) ** 2).sum(-1) for n, c in cfg.palette.items()}
-    return err_c, ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1)
+    wgt = edge_weight(target_rgb.shape, cfg)
+    err_c = {n: ((tgt - oklab(hex_rgb(c))) ** 2).sum(-1) * wgt for n, c in cfg.palette.items()}
+    return err_c, ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1) * wgt
 
 
 def to_px(p, cfg):
@@ -389,6 +405,7 @@ def plan(target_rgb, cfg, log=print):
         # passes below then finish whatever this leaves.
         labels = np.argmin(np.stack([err_c[n] for n in names] + [err]), 0).astype(np.uint8)
         labels = cv2.medianBlur(labels, 5)            # drop speckle
+        inside = edge_weight((h, w), cfg) > 0
         regions = []
         for ci in range(len(names)):
             mask = labels == ci
@@ -407,7 +424,7 @@ def plan(target_rgb, cfg, log=print):
                 for _ in range(3):
                     if len(passes) >= cfg.max_passes:
                         break
-                    todo = (mask & (shown != ci)).astype(np.float32)
+                    todo = (mask & inside & (shown != ci)).astype(np.float32)
                     new = cv2.filter2D(todo, -1, s["kf"], borderType=cv2.BORDER_CONSTANT) / s["area"]
                     new[:k], new[-k:], new[:, :k], new[:, -k:] = 0, 0, 0, 0
                     holes = choose_holes(np.where(fits, new * hug, 0), g["dt_min_new"], r, gap_px)
@@ -478,7 +495,8 @@ def perceived_error(target_rgb, canvas, cfg):
     sigma = cfg.board_width * cfg.px_per_mm / 200
     blur = lambda a: cv2.GaussianBlur(a, (0, 0), sigma)
     bt = blur(tgt)
-    mse = lambda a, b: float(((a - b) ** 2).sum(-1).mean())
+    wgt = edge_weight(target_rgb.shape, cfg)
+    mse = lambda a, b: float((((a - b) ** 2).sum(-1) * wgt).mean())
     return 0.5 * mse(got, tgt) / mse(bare, tgt) + 0.5 * mse(blur(got), bt) / mse(blur(bare), bt)
 
 
@@ -724,6 +742,8 @@ def main():
     ap.add_argument("--board-width", type=float, default=d.board_width, help="mm")
     ap.add_argument("--px-per-mm", type=float, default=d.px_per_mm, help="simulation resolution")
     ap.add_argument("--gap", type=float, default=d.gap, help="mm of wood kept between holes in a pass")
+    ap.add_argument("--edge-margin", type=float, default=d.edge_margin,
+                    help="mm strip along the board's outer edge that need not match (0 = match to the edge)")
     ap.add_argument("--jitter", type=float, help="randomness in hole choice (default 0.15)")
     ap.add_argument("--genes", help="JSON file of planner genes, e.g. written by evolve.py")
     ap.add_argument("--max-passes", type=int, default=d.max_passes)
@@ -747,7 +767,7 @@ def main():
 
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
-                 gap=a.gap, max_passes=a.max_passes, seed=a.seed,
+                 gap=a.gap, edge_margin=a.edge_margin, max_passes=a.max_passes, seed=a.seed,
                  refine=a.refine, sectors=a.sectors, compact=a.compact, dt=a.dt)
     if a.genes:
         loaded = json.load(open(a.genes))
