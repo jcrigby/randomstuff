@@ -175,7 +175,7 @@ def main():
             kfit, _ = evaluate(pool, kids, n_train)
             # Widen the search while children keep winning, narrow it when they stop.
             better = sum(k < pfit[0] for k in kfit) / len(kfit)
-            sigma = float(np.clip(sigma * (1.25 if better > 0.2 else 0.85), 0.02, 0.4))
+            sigma = float(np.clip(sigma * (1.25 if better > 0.2 else 0.85), 0.05, 0.4))
             pop, fit = parents + kids, pfit + kfit     # parents survive: never get worse
             best = int(np.argmin(fit))
             history.append(fit[best])
