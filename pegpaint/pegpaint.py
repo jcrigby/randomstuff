@@ -243,6 +243,7 @@ class Renderer:
             (tw2, int(tw2 * th / tw)), Image.LANCZOS)
         self.counts = {n: 0 for n in cfg.palette}
         self.total = 0
+        self.still_at, self.stills = {}, []   # peg count -> percent; captured boards
         self.f_big, self.f_mid, self.f_sm = font(34, True), font(24), font(18)
 
     def _circle(self, img, x, y, r, color, thickness=-1):
@@ -263,6 +264,8 @@ class Renderer:
         self._circle(self.board, x, y, max(r - max(1.0, r * 0.10), 0.5), rgb)
         self.counts[name] += 1
         self.total += 1
+        if self.total in self.still_at:
+            self.stills.append((self.still_at[self.total], self.total, self.board.copy()))
 
     def frame(self, pass_i=None, phase="", done=0, err=1.0, head=None):
         img = np.full((self.H, self.W, 3), (24, 26, 30), np.uint8)
@@ -307,8 +310,32 @@ class Renderer:
         return np.asarray(pil)
 
 
-def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1080), log=print):
+def save_stills(stills, folder):
+    """Write each captured board plus one labelled contact sheet."""
+    import os
+    os.makedirs(folder, exist_ok=True)
+    cols = min(5, len(stills))
+    rows = math.ceil(len(stills) / cols)
+    tw = 640
+    th = round(tw * stills[0][2].shape[0] / stills[0][2].shape[1])
+    sheet = Image.new("RGB", (cols * (tw + 12) + 12, rows * (th + 44) + 12), (24, 26, 30))
+    d = ImageDraw.Draw(sheet)
+    for i, (pct, count, board) in enumerate(stills):
+        im = Image.fromarray(board)
+        im.save(os.path.join(folder, f"still_{pct:03d}pct.png"))
+        x, y = 12 + (i % cols) * (tw + 12), 12 + (i // cols) * (th + 44)
+        d.text((x, y), f"{pct}%  ({count} pegs)", font=font(24, True), fill=(240, 240, 240))
+        sheet.paste(im.resize((tw, th), Image.LANCZOS), (x, y + 34))
+    sheet.save(os.path.join(folder, "contact_sheet.png"))
+
+
+def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1080), log=print,
+                 stills=None, still_step=10):
     rd = Renderer(target_rgb, cfg, passes, size)
+    if stills:
+        total = sum(len(p.holes) for p in passes)
+        for pct in sorted(set(range(still_step, 100, still_step)) | {100}):
+            rd.still_at[max(1, math.ceil(total * pct / 100))] = pct
     ff = subprocess.Popen(
         ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
          "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
@@ -341,6 +368,8 @@ def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1
     if ff.wait():
         sys.exit("ffmpeg failed")
     log("")
+    if stills and rd.stills:
+        save_stills(rd.stills, stills)
     return final, rd.board
 
 
@@ -401,6 +430,9 @@ def main():
     ap.add_argument("--seconds", type=float, default=45, help="approximate video length")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--plan", help="also write the hole list (JSON) for the machine")
+    ap.add_argument("--stills", metavar="DIR", help="save the board at every --still-step percent "
+                                                    "of the final peg count, plus a contact sheet")
+    ap.add_argument("--still-step", type=int, default=10, help="percent between stills (default 10)")
     ap.add_argument("--png", help="also write the finished board as an image")
     a = ap.parse_args()
 
@@ -431,7 +463,8 @@ def main():
             json.dump({"board_mm": [cfg.board_width, h / cfg.px_per_mm], "palette": cfg.palette,
                        "passes": [{"color": p.color, "dia_mm": round(p.dia, 2),
                                    "holes_mm": np.round(p.holes, 2).tolist()} for p in passes]}, f)
-    _, board = render_video(target, cfg, passes, a.out, a.fps, a.seconds)
+    _, board = render_video(target, cfg, passes, a.out, a.fps, a.seconds,
+                            stills=a.stills, still_step=max(1, a.still_step))
     if a.png:
         Image.fromarray(board).save(a.png)
     print("wrote", a.out)

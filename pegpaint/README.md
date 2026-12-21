@@ -21,4 +21,5 @@ Knobs: `--palette` (default original Crayola 8 + white), `--auto-palette N` (pic
 colours from the image itself), `--density` (0..1),
 `--sizes`, `--min-dia`, `--max-dia`, `--board-width`, `--gap`, `--max-passes`,
 `--seed`, `--seconds`. `--plan plan.json` writes the hole list per pass in mm;
-`--png` writes the finished board. See `--help`.
+`--png` writes the finished board; `--stills DIR` saves the board at every 10% of
+the final peg count (`--still-step` to change) plus a contact sheet. See `--help`.
