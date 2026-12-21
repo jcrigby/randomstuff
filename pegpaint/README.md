@@ -48,3 +48,16 @@ so the result is never worse than the defaults on the training set.
 
     python3 evolve.py --image a.png --image b.png --holdout demo -o genes.json
     python3 pegpaint.py --image a.png --auto-palette 9 --genes genes.json
+
+## Experimental planner modes
+
+- `--refine`: after a pass's holes are picked, nudge each one's position and try the
+  next size up or down, keeping a change that gains more and still clears every
+  other hole in the pass. The pass is then split into one sub-pass per size.
+- `--sectors`: pick one hole per grid cell (kept wholly inside the cell) instead of
+  greedy packing, so holes cannot intersect by construction.
+- `--compact`: afterwards drop pegs completely hidden under later ones and pull pegs
+  forward into earlier passes of the same colour and size where order allows. The
+  picture is unchanged.
+
+`compare.py --image a.png --image demo` scores the variants with the fitness function.

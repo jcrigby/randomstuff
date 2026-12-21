@@ -65,6 +65,10 @@ class Config:
     max_passes: int = 80
     max_passes_per_size: int = 30
     seed: int = 1
+    refine: bool = False        # nudge each hole's position and size after picking it
+    sectors: bool = False       # pick one hole per grid cell instead of greedy packing
+    sector_scale: float = 1.25  # grid cell side, in peg diameters
+    compact: bool = False       # afterwards drop hidden pegs and merge passes
     genes: dict = field(default_factory=lambda: dict(DEFAULT_GENES))
 
 
@@ -160,6 +164,162 @@ def drill_order(holes, r):
                                         p[0] if int(p[1] // band) % 2 == 0 else -p[0]))
 
 
+def choose_sectors(score, thresh, r, gap_px, scale, rng):
+    """One hole per grid cell, kept wholly inside its cell, so holes can
+    never intersect. The grid gets a random offset each pass so cell borders
+    do not line up from pass to pass."""
+    h, w = score.shape
+    m = int(math.ceil(r + gap_px / 2))                 # centre's margin inside a cell
+    cell = max(2 * m + 1, int(round(scale * (2 * r + gap_px))))
+    oy, ox = (int(v) for v in rng.integers(0, cell, 2))
+    ny, nx = -(-(h + oy) // cell), -(-(w + ox) // cell)
+    pad = np.zeros((ny * cell, nx * cell), np.float32)
+    pad[oy:oy + h, ox:ox + w] = score
+    loc = np.arange(cell)
+    inner = (loc >= m) & (loc <= cell - 1 - m)
+    cells = pad.reshape(ny, cell, nx, cell).transpose(0, 2, 1, 3)
+    cells = np.where(inner[:, None] & inner[None, :], cells, 0).reshape(ny, nx, cell * cell)
+    arg = cells.argmax(-1)
+    val = np.take_along_axis(cells, arg[..., None], -1)[..., 0]
+    cy, cx = np.nonzero(val > thresh)
+    order = np.argsort(-val[cy, cx], kind="stable")
+    a = arg[cy, cx]
+    xs = cx * cell + a % cell - ox
+    ys = cy * cell + a // cell - oy
+    return [(int(xs[i]), int(ys[i])) for i in order]
+
+
+def refine(holes, si, sz, gmaps, thr_sum, gap_px):
+    """Nudge each chosen hole: try nearby positions and the next size up or
+    down, keeping a change when it gains more and still clears every other
+    hole in the pass. Returns {size index: [holes]}."""
+    n = len(holes)
+    px = np.array(holes, np.float32).reshape(n, 2)
+    rad = np.full(n, sz[si]["r"], np.float32)
+    sidx = [si] * n
+    h, w = gmaps[si].shape
+    half = int(math.ceil(sz[si]["r"] / 2))
+    r_big = max(sz[j]["r"] for j in (si - 1, si, si + 1) if 0 <= j < len(sz))
+    for i in range(n):
+        x, y = int(px[i, 0]), int(px[i, 1])
+        best = (float(gmaps[si][y, x]) * 1.02, x, y, si)
+        d = np.hypot(px[:, 0] - x, px[:, 1] - y)
+        near = d < rad + r_big + half + gap_px + 1
+        near[i] = False
+        ox, oy, orad = px[near, 0], px[near, 1], rad[near]
+        y0, y1, x0, x1 = max(y - half, 0), min(y + half + 1, h), max(x - half, 0), min(x + half + 1, w)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        for sj in (si - 1, si, si + 1):
+            if not 0 <= sj < len(sz) or gmaps[sj] is None:
+                continue
+            win = gmaps[sj][y0:y1, x0:x1]
+            ok = win > thr_sum[sj]
+            if len(ox):
+                clear = ((xx[..., None] - ox) ** 2 + (yy[..., None] - oy) ** 2
+                         >= (sz[sj]["r"] + orad + gap_px) ** 2)
+                ok &= clear.all(-1)
+            if not ok.any():
+                continue
+            j = int(np.where(ok, win, -np.inf).argmax())
+            v = float(win.flat[j])
+            if v > best[0]:
+                best = (v, x0 + j % win.shape[1], y0 + j // win.shape[1], sj)
+        px[i] = best[1], best[2]
+        rad[i] = sz[best[3]]["r"]
+        sidx[i] = best[3]
+    groups = {}
+    for i in range(n):
+        groups.setdefault(sidx[i], []).append((int(px[i, 0]), int(px[i, 1])))
+    return groups
+
+
+def error_maps(target_rgb, cfg):
+    """Per-pixel squared OKLab error under each palette colour, and bare."""
+    tgt = oklab(target_rgb)
+    err_c = {n: ((tgt - oklab(hex_rgb(c))) ** 2).sum(-1) for n, c in cfg.palette.items()}
+    return err_c, ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1)
+
+
+def to_px(p, cfg):
+    """A pass's holes as integer simulation pixels, and its peg radius."""
+    xy = np.rint(np.asarray(p.holes) * cfg.px_per_mm - 0.5).astype(int).reshape(-1, 2)
+    return xy, p.dia * cfg.px_per_mm / 2
+
+
+def simulate(passes, target_rgb, cfg):
+    """Replay passes: returns the finished canvas and fills in err_after."""
+    err_c, err = error_maps(target_rgb, cfg)
+    err0 = float(err.sum())
+    canvas = np.empty(target_rgb.shape, np.uint8)
+    canvas[:] = hex_rgb(WOOD)
+    for p in passes:
+        xy, r = to_px(p, cfg)
+        kern = disc(r)
+        k = kern.shape[0] // 2
+        rgb = hex_rgb(cfg.palette[p.color])
+        for x, y in xy:
+            sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
+            err[sl][kern] = err_c[p.color][sl][kern]
+            canvas[sl][kern] = rgb
+        p.err_after = float(err.sum()) / err0
+    return canvas
+
+
+def compact(passes, shape, cfg):
+    """Same picture, fewer pegs and passes.
+
+    Drops pegs that end up completely hidden under later ones, then regroups
+    the rest into fewer one-colour one-size passes where it can. The picture is
+    unchanged as long as, wherever two pegs of different colours overlap, the
+    later one stays later; pegs in a pass must still not intersect.
+    """
+    xs, ys, rs, cols, dias, slots = [], [], [], [], [], []
+    kinds = [(p.color, p.dia) for p in passes]
+    for s, p in enumerate(passes):
+        xy, r = to_px(p, cfg)
+        for x, y in xy:
+            xs.append(x); ys.append(y); rs.append(r); cols.append(p.color); dias.append(p.dia)
+            slots.append(s)
+    n = len(xs)
+    top = np.full(shape[:2], -1, np.int32)            # which peg shows at each pixel
+    for i in range(n):
+        kern = disc(rs[i])
+        k = kern.shape[0] // 2
+        top[ys[i] - k:ys[i] + k + 1, xs[i] - k:xs[i] + k + 1][kern] = i
+    keep = np.unique(top)
+    keep = keep[keep >= 0]
+    x, y, r = (np.array(v, np.float32)[keep] for v in (xs, ys, rs))
+    col = [cols[i] for i in keep]
+    dia = [dias[i] for i in keep]
+    slot = [slots[i] for i in keep]     # original pass of each surviving peg
+    n = len(keep)
+    gap = cfg.gap * cfg.px_per_mm
+    # Walk the pegs in their original order and pull each one forward into the
+    # earliest earlier pass of its own colour and size that comes after every
+    # differently coloured peg it must cover and where it touches nothing.
+    members = {}                        # pass slot -> pegs now in it
+    for j in range(n):
+        d = np.hypot(x[:j] - x[j], y[:j] - y[j])
+        touch = np.nonzero(d <= r[:j] + r[j] + gap)[0]
+        under = [i for i in touch if col[i] != col[j] and d[i] <= r[i] + r[j]]
+        floor = max((slot[i] for i in under), default=-1)
+        clash = {slot[i] for i in touch if col[i] == col[j] and dia[i] == dia[j]}
+        for s in sorted(members):
+            if s >= slot[j]:
+                break
+            if s > floor and s not in clash and kinds[s] == (col[j], dia[j]):
+                slot[j] = s
+                break
+        members.setdefault(slot[j], []).append(j)
+    out = []
+    for s in sorted(members):
+        batch = members[s]
+        holes = drill_order([(float(x[i]), float(y[i])) for i in batch], r[batch[0]])
+        mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
+        out.append(Pass(kinds[s][0], kinds[s][1], mm, 0.0))
+    return out
+
+
 def plan(target_rgb, cfg, log=print):
     """target_rgb: (H, W, 3) uint8 at simulation resolution.
 
@@ -169,11 +329,8 @@ def plan(target_rgb, cfg, log=print):
     g = cfg.genes
     rng = np.random.default_rng(cfg.seed)
     h, w = target_rgb.shape[:2]
-    tgt = oklab(target_rgb)
     names = list(cfg.palette)
-    # Per-pixel squared error if that pixel were covered by each colour.
-    err_c = {n: ((tgt - oklab(hex_rgb(cfg.palette[n]))) ** 2).sum(-1) for n in names}
-    err = ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1)   # bare board
+    err_c, err = error_maps(target_rgb, cfg)
     err0 = float(err.sum())
     canvas = np.empty((h, w, 3), np.uint8)
     canvas[:] = hex_rgb(WOOD)
@@ -181,59 +338,86 @@ def plan(target_rgb, cfg, log=print):
     # density 0 -> only pegs that fix glaring errors; 1 -> nearly any gain.
     base_thresh = 0.03 * (0.01 ** cfg.density) * g["thresh_mul"]
     base_pass_gain = err0 * 0.004 * (0.05 ** cfg.density) * g["pass_mul"]
-    sizes = peg_sizes(cfg)
-    r_max = max(sizes) * cfg.px_per_mm / 2
     gap_px = cfg.gap * cfg.px_per_mm
+    sz = []
+    for dia in peg_sizes(cfg):
+        r = dia * cfg.px_per_mm / 2
+        kern = disc(r)
+        if kern.shape[0] <= min(h, w):
+            sz.append(dict(dia=float(dia), r=r, kern=kern, k=kern.shape[0] // 2,
+                           kf=kern.astype(np.float32), area=float(kern.sum())))
+    r_max = max(s["r"] for s in sz)
     passes = []
 
+    def gain_map(n, s):
+        """Total error reduction for a peg of this colour and size at each centre."""
+        delta = err - err_c[n]
+        if g["harm"] != 1:               # weigh pixels a peg would make worse
+            delta = np.where(delta < 0, delta * g["harm"], delta)
+        gm = cv2.filter2D(delta, -1, s["kf"], borderType=cv2.BORDER_CONSTANT)
+        k = s["k"]
+        gm[:k], gm[-k:], gm[:, :k], gm[:, -k:] = 0, 0, 0, 0
+        return gm
+
+    def apply(n, s, holes):
+        holes = drill_order(holes, s["r"])
+        kern, k = s["kern"], s["k"]
+        rgb = hex_rgb(cfg.palette[n])
+        for x, y in holes:
+            sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
+            err[sl][kern] = err_c[n][sl][kern]
+            canvas[sl][kern] = rgb
+        frac = float(err.sum()) / err0
+        mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
+        passes.append(Pass(n, s["dia"], mm, frac))
+        log(f"pass {len(passes):3d}: {n:7s} {s['dia']:5.1f}mm  {len(holes):5d} pegs"
+            f"  error left {frac * 100:5.1f}%")
+
     for rnd in range(int(round(g["rounds"]))):
-        for dia in sizes:
-            r = dia * cfg.px_per_mm / 2
-            kern = disc(r)
-            k = kern.shape[0] // 2
-            if 2 * k + 1 > min(h, w):
-                continue
-            kf = kern.astype(np.float32)
-            area = float(kf.sum())
-            thresh = base_thresh * (r / r_max) ** g["size_exp"] * g["round_decay"] ** rnd
+        decay = g["round_decay"] ** rnd
+        thr = [base_thresh * (s["r"] / r_max) ** g["size_exp"] * decay for s in sz]
+        for si, s in enumerate(sz):
             # Small pegs earn less each, so a pass of them needs less to be worth it.
-            min_pass_gain = base_pass_gain * r / r_max * g["round_decay"] ** rnd
+            min_pass_gain = base_pass_gain * s["r"] / r_max * decay
             for _ in range(cfg.max_passes_per_size):
                 if len(passes) >= cfg.max_passes:
                     break
-                noise = 1 + g["jitter"] * rng.standard_normal((h, w)).astype(np.float32)
+                noise = (1 + g["jitter"] * rng.standard_normal((h, w)).astype(np.float32)
+                         if g["jitter"] else 1)
                 best = None
                 for n in names:
-                    delta = err - err_c[n]
-                    if g["harm"] != 1:       # weigh pixels a peg would make worse
-                        delta = np.where(delta < 0, delta * g["harm"], delta)
-                    # Mean error reduction over the disc for a peg centred here.
-                    gain = cv2.filter2D(delta, -1, kf, borderType=cv2.BORDER_CONSTANT) / area
-                    score = gain * noise
-                    score[:k], score[-k:], score[:, :k], score[:, -k:] = 0, 0, 0, 0
-                    holes = choose_holes(score, thresh, r, gap_px)
+                    gm = gain_map(n, s)
+                    score = gm / s["area"] * noise    # mean gain over the disc
+                    if cfg.sectors:
+                        holes = choose_sectors(score, thr[si], s["r"], gap_px, cfg.sector_scale, rng)
+                    else:
+                        holes = choose_holes(score, thr[si], s["r"], gap_px)
                     if not holes:
                         continue
-                    total = sum(float(gain[y, x]) for x, y in holes) * area
+                    total = sum(float(gm[y, x]) for x, y in holes)
                     # pass_alpha 0 = pick the pass with most total gain,
                     # 1 = the pass with the best gain per peg.
                     key = total / len(holes) ** g["pass_alpha"]
                     if best is None or key > best[0]:
-                        best = (key, n, holes, total)
+                        best = (key, n, holes, total, gm)
                 if best is None or best[3] < min_pass_gain:
                     break
-                _, n, holes, _ = best
-                holes = drill_order(holes, r)
-                rgb = hex_rgb(cfg.palette[n])
-                for x, y in holes:
-                    sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
-                    err[sl][kern] = err_c[n][sl][kern]
-                    canvas[sl][kern] = rgb
-                frac = float(err.sum()) / err0
-                mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
-                passes.append(Pass(n, float(dia), mm, frac))
-                log(f"pass {len(passes):3d}: {n:7s} {dia:5.1f}mm  {len(holes):5d} pegs"
-                    f"  error left {frac * 100:5.1f}%")
+                _, n, holes, _, gm = best
+                if cfg.refine:
+                    gmaps = [gm if j == si else gain_map(n, sz[j]) if abs(j - si) == 1 else None
+                             for j in range(len(sz))]
+                    groups = refine(holes, si, sz, gmaps,
+                                    [t * q["area"] for t, q in zip(thr, sz)], gap_px)
+                    for sj in sorted(groups):         # one colour, largest size first
+                        apply(n, sz[sj], groups[sj])
+                else:
+                    apply(n, s, holes)
+    if cfg.compact and passes:
+        before = len(passes), sum(len(p.holes) for p in passes)
+        passes = compact(passes, target_rgb.shape, cfg)
+        canvas = simulate(passes, target_rgb, cfg)
+        log(f"compacted {before[0]} passes / {before[1]} pegs -> "
+            f"{len(passes)} passes / {sum(len(p.holes) for p in passes)} pegs")
     return passes, canvas
 
 
@@ -500,6 +684,12 @@ def main():
     ap.add_argument("--jitter", type=float, help="randomness in hole choice (default 0.15)")
     ap.add_argument("--genes", help="JSON file of planner genes, e.g. written by evolve.py")
     ap.add_argument("--max-passes", type=int, default=d.max_passes)
+    ap.add_argument("--refine", action="store_true",
+                    help="nudge each hole's position and size after picking it")
+    ap.add_argument("--sectors", action="store_true",
+                    help="pick one hole per grid cell instead of greedy packing")
+    ap.add_argument("--compact", action="store_true",
+                    help="afterwards drop hidden pegs and merge passes (same picture)")
     ap.add_argument("--seed", type=int, default=d.seed)
     ap.add_argument("--seconds", type=float, default=45, help="approximate video length")
     ap.add_argument("--fps", type=int, default=30)
@@ -512,7 +702,8 @@ def main():
 
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
-                 gap=a.gap, max_passes=a.max_passes, seed=a.seed)
+                 gap=a.gap, max_passes=a.max_passes, seed=a.seed,
+                 refine=a.refine, sectors=a.sectors, compact=a.compact)
     if a.genes:
         loaded = json.load(open(a.genes))
         cfg.genes.update(loaded.get("genes", loaded))
