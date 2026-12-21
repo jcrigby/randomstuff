@@ -167,6 +167,7 @@ def cmd_next(a):
         liked.remove(best)
     order = [int(i) for i in rng.permutation(shown)]          # so the champion is not always A
     cfg, target = setup(spec)
+    cfg.show_bare = a.show_bare      # bare board in a loud colour: pegged or not is then obvious
     tiles = []
     for i in order:
         cfg.genes = {**P.DEFAULT_GENES, **pool[i]}
@@ -236,6 +237,8 @@ def main():
     s = sub.add_parser("next")
     s.add_argument("--pool", type=int, default=16, help="candidates evaluated per round")
     s.add_argument("--show", type=int, default=4, help="candidates shown per round")
+    s.add_argument("--show-bare", default="#00FFFF", metavar="COLOUR",
+                   help='colour to draw bare board in ("" = its real colour)')
     s = sub.add_parser("pick")
     s.add_argument("letter")
     sub.add_parser("status")

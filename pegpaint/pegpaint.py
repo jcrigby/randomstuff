@@ -75,6 +75,7 @@ class Config:
     max_passes_per_size: int = 30
     seed: int = 1
     wood: str = WOOD            # colour of the bare board
+    show_bare: str = ""         # draw bare board in this colour instead, to make it stand out
     refine: bool = False        # nudge each hole's position and size after picking it
     sectors: bool = False       # pick one hole per grid cell instead of greedy packing
     sector_scale: float = 1.25  # grid cell side, in peg diameters
@@ -641,7 +642,7 @@ class Renderer:
         self.bx = pad + (self.W - self.panel_w - 2 * pad - self.bw) // 2
         self.by = (self.H - self.bh) // 2
         self.mm = self.scale * cfg.px_per_mm          # render px per mm
-        self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed), cfg.wood)
+        self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed), cfg.show_bare or cfg.wood)
         tw2 = self.panel_w - 40
         m = trim_px(cfg)
         self.trim = int(round(m * self.scale))        # margin in render pixels
@@ -853,6 +854,9 @@ def main():
                     help="pick N peg colours from the image itself instead of --palette")
     ap.add_argument("--wood", help='bare board colour as #rrggbb, or "auto" to take the image\'s '
                                    "most common colour so that area can stay unpegged")
+    ap.add_argument("--show-bare", metavar="COLOUR", default="",
+                    help="draw the bare board in this colour (e.g. #00ffff) so unpegged areas stand "
+                         "out from board-coloured pegs; display only, planning is unaffected")
     ap.add_argument("--density", type=float, default=d.density, help="0..1 (default %(default)s)")
     ap.add_argument("--sizes", type=int, default=d.n_sizes, help="number of distinct peg sizes")
     ap.add_argument("--min-dia", type=float, default=d.min_dia, help="smallest peg, mm")
@@ -888,6 +892,7 @@ def main():
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
                  gap=a.gap, max_passes=a.max_passes, seed=a.seed,
                  refine=a.refine, sectors=a.sectors, compact=not a.no_compact, dt=a.dt)
+    cfg.show_bare = ("#" + a.show_bare.lstrip("#")) if a.show_bare else ""
     cfg.edge_margin = a.max_dia / 2 if a.edge_margin is None else max(a.edge_margin, 0)
     if a.genes:
         loaded = json.load(open(a.genes))
