@@ -17,7 +17,8 @@ most is run. Sizes go from largest to smallest, so big fields get filled first
 and later passes (often white) carve detail back in. `--jitter` mixes some
 randomness into the choice.
 
-Knobs: `--palette` (default original Crayola 8 + white), `--density` (0..1),
+Knobs: `--palette` (default original Crayola 8 + white), `--auto-palette N` (pick N
+colours from the image itself), `--density` (0..1),
 `--sizes`, `--min-dia`, `--max-dia`, `--board-width`, `--gap`, `--max-passes`,
 `--seed`, `--seconds`. `--plan plan.json` writes the hole list per pass in mm;
 `--png` writes the finished board. See `--help`.

@@ -83,6 +83,23 @@ def oklab(rgb):
     return np.cbrt(c @ m1.T) @ m2.T
 
 
+def palette_from_image(rgb, n, seed=1):
+    """Pick n peg colours from the picture: k-means clusters in OKLab."""
+    small = cv2.resize(rgb, (200, max(1, round(200 * rgb.shape[0] / rgb.shape[1]))),
+                       interpolation=cv2.INTER_AREA).reshape(-1, 3)
+    cv2.setRNGSeed(seed)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5)
+    _, labels, _ = cv2.kmeans(oklab(small).astype(np.float32), n, None, crit, 8,
+                              cv2.KMEANS_PP_CENTERS)
+    labels = labels.ravel()
+    pal = {}
+    for i in np.argsort(-np.bincount(labels, minlength=n)):      # biggest area first
+        if (labels == i).any():
+            r, g, b = np.median(small[labels == i], axis=0).astype(int)
+            pal["#%02x%02x%02x" % (r, g, b)] = "#%02x%02x%02x" % (r, g, b)
+    return pal
+
+
 # --------------------------------------------------------------- planner ----
 
 def disc(r):
@@ -369,6 +386,8 @@ def main():
     ap.add_argument("-o", "--out", default="pegpaint.mp4")
     ap.add_argument("--palette", help='JSON file or string {"name": "#rrggbb", ...} '
                                       "(default: original Crayola 8 + white)")
+    ap.add_argument("--auto-palette", type=int, metavar="N",
+                    help="pick N peg colours from the image itself instead of --palette")
     ap.add_argument("--density", type=float, default=d.density, help="0..1 (default %(default)s)")
     ap.add_argument("--sizes", type=int, default=d.n_sizes, help="number of distinct peg sizes")
     ap.add_argument("--min-dia", type=float, default=d.min_dia, help="smallest peg, mm")
@@ -393,6 +412,9 @@ def main():
         cfg.palette = json.loads(s if s.lstrip().startswith("{") else open(s).read())
 
     src = np.asarray(Image.open(a.image).convert("RGB")) if a.image else demo_image()
+    if a.auto_palette:
+        cfg.palette = palette_from_image(src, a.auto_palette, cfg.seed)
+        print("palette from image:", " ".join(cfg.palette))
     w = int(round(cfg.board_width * cfg.px_per_mm))
     h = int(round(w * src.shape[0] / src.shape[1]))
     target = cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA)
