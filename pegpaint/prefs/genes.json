@@ -1,11 +1,11 @@
 {
  "genes": {
   "thresh_mul": 0.8478,
-  "pass_mul": 1.9837,
-  "size_exp": 0.357,
+  "pass_mul": 2.3682,
+  "size_exp": -0.0047,
   "harm": 0.9614,
-  "pass_alpha": 0.0529,
-  "jitter": 0.0,
+  "pass_alpha": 0.1748,
+  "jitter": 0.0031,
   "size_curve": 0.5775,
   "rounds": 1,
   "round_decay": 0.8705,
