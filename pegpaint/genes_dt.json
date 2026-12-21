@@ -1,0 +1,54 @@
+{
+ "genes": {
+  "thresh_mul": 0.3053,
+  "pass_mul": 2.3928,
+  "size_exp": -0.4146,
+  "harm": 0.7116,
+  "pass_alpha": 0.0749,
+  "jitter": 0.0,
+  "size_curve": 0.9692,
+  "rounds": 2,
+  "round_decay": 0.581,
+  "dt_overhang": 0.4149,
+  "dt_min_new": 0.6981,
+  "dt_hug": 0.2099
+ },
+ "fitness_settings": {
+  "sec_per_peg": 4.0,
+  "sec_per_pass": 60.0,
+  "error_per_hour": 0.001
+ },
+ "modes": [
+  "dt",
+  "compact"
+ ],
+ "train": [
+  "/tmp/claude-0/s/316839993462/scratchpad/dl/chatgpt_image.png",
+  "/tmp/claude-0/s/316839993462/scratchpad/dl2/image0.png"
+ ],
+ "holdout": [
+  "demo"
+ ],
+ "train_fitness": {
+  "before": 0.018098193086360646,
+  "after": 0.01667045676539048
+ },
+ "holdout_fitness": {
+  "before": 0.016876240720013914,
+  "after": 0.01877954164712288
+ },
+ "best_by_generation": [
+  0.017544572643533426,
+  0.017544572643533426,
+  0.017168939676947145,
+  0.017004619115359124,
+  0.017004619115359124,
+  0.017004619115359124,
+  0.016975460471838393,
+  0.016908640257914075,
+  0.016904627757505983,
+  0.01687158001748864,
+  0.016730460210144214,
+  0.01667045676539048
+ ]
+}
