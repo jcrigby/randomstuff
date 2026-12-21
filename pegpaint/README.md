@@ -23,3 +23,28 @@ colours from the image itself), `--density` (0..1),
 `--seed`, `--seconds`. `--plan plan.json` writes the hole list per pass in mm;
 `--png` writes the finished board; `--stills DIR` saves the board at every 10% of
 the final peg count (`--still-step` to change) plus a contact sheet (stills show pegs only, never open holes). See `--help`.
+
+## Evolving the planner
+
+`evolve.py` tunes the planning algorithm itself. The planner's adjustable parts
+are nine "genes" (`DEFAULT_GENES` in `pegpaint.py`): how much gain a peg and a
+pass need, how that scales with peg size, how much overshoot is tolerated, how
+the next pass is chosen, the spacing of sizes, randomness, and how many
+large-to-small sweeps to make.
+
+Fitness (lower is better), averaged over the training images:
+
+    perceived error + error_per_hour * machine hours
+
+- perceived error: OKLab error against the target, half sharp and half blurred
+  (seen from a distance), as a fraction of the bare board's error
+- machine hours: `pegs * sec_per_peg + passes * sec_per_pass` (defaults 4 s, 60 s)
+- `--error-per-hour` is the exchange rate between the two (default 0.001: an
+  extra machine hour must buy 0.1 percentage points of error)
+
+Each generation keeps the best few gene sets, crosses and mutates them into
+children, and scores every child by running the full planner. Parents survive,
+so the result is never worse than the defaults on the training set.
+
+    python3 evolve.py --image a.png --image b.png --holdout demo -o genes.json
+    python3 pegpaint.py --image a.png --auto-palette 9 --genes genes.json

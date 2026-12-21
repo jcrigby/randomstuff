@@ -38,6 +38,19 @@ CRAYOLA_8_PLUS_WHITE = {
 }
 WOOD = "#D9B88A"
 
+# Tunable parts of the planning algorithm (what evolve.py optimises).
+DEFAULT_GENES = {
+    "thresh_mul": 1.0,    # scales the gain a peg needs to be placed
+    "pass_mul": 1.0,      # scales the gain a whole pass needs to be run
+    "size_exp": 0.0,      # >0: smaller pegs need less gain each, <0: more
+    "harm": 1.0,          # weight on pixels a peg makes worse (<1 tolerates overshoot)
+    "pass_alpha": 0.0,    # 0: choose pass by total gain, 1: by gain per peg
+    "jitter": 0.15,       # randomness mixed into hole choice
+    "size_curve": 1.0,    # spacing of peg sizes between max and min
+    "rounds": 1,          # times to sweep large->small through the sizes
+    "round_decay": 0.6,   # threshold multiplier for each later round
+}
+
 
 @dataclass
 class Config:
@@ -49,10 +62,10 @@ class Config:
     board_width: float = 600.0  # mm
     px_per_mm: float = 1.0      # simulation resolution
     gap: float = 0.5            # mm of wood left between holes of one pass
-    jitter: float = 0.15        # randomness mixed into hole choice
     max_passes: int = 80
     max_passes_per_size: int = 30
     seed: int = 1
+    genes: dict = field(default_factory=lambda: dict(DEFAULT_GENES))
 
 
 @dataclass
@@ -111,7 +124,10 @@ def disc(r):
 def peg_sizes(cfg):
     if cfg.n_sizes <= 1:
         return [cfg.max_dia]
-    return list(np.geomspace(cfg.max_dia, cfg.min_dia, cfg.n_sizes))
+    # size_curve 1 = geometric spacing; >1 bunches sizes near the largest,
+    # <1 bunches them near the smallest.
+    t = np.linspace(0, 1, cfg.n_sizes) ** cfg.genes["size_curve"]
+    return list(cfg.max_dia * (cfg.min_dia / cfg.max_dia) ** t)
 
 
 def choose_holes(score, thresh, r, gap_px):
@@ -145,7 +161,12 @@ def drill_order(holes, r):
 
 
 def plan(target_rgb, cfg, log=print):
-    """target_rgb: (H, W, 3) uint8 at simulation resolution. Returns [Pass]."""
+    """target_rgb: (H, W, 3) uint8 at simulation resolution.
+
+    Returns ([Pass], canvas) where canvas is the finished board's colours at
+    simulation resolution.
+    """
+    g = cfg.genes
     rng = np.random.default_rng(cfg.seed)
     h, w = target_rgb.shape[:2]
     tgt = oklab(target_rgb)
@@ -154,52 +175,100 @@ def plan(target_rgb, cfg, log=print):
     err_c = {n: ((tgt - oklab(hex_rgb(cfg.palette[n]))) ** 2).sum(-1) for n in names}
     err = ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1)   # bare board
     err0 = float(err.sum())
+    canvas = np.empty((h, w, 3), np.uint8)
+    canvas[:] = hex_rgb(WOOD)
 
     # density 0 -> only pegs that fix glaring errors; 1 -> nearly any gain.
-    thresh = 0.03 * (0.01 ** cfg.density)
-    base_pass_gain = err0 * 0.004 * (0.05 ** cfg.density)
-    r_max = max(peg_sizes(cfg)) * cfg.px_per_mm / 2
+    base_thresh = 0.03 * (0.01 ** cfg.density) * g["thresh_mul"]
+    base_pass_gain = err0 * 0.004 * (0.05 ** cfg.density) * g["pass_mul"]
+    sizes = peg_sizes(cfg)
+    r_max = max(sizes) * cfg.px_per_mm / 2
     gap_px = cfg.gap * cfg.px_per_mm
     passes = []
 
-    for dia in peg_sizes(cfg):
-        r = dia * cfg.px_per_mm / 2
-        kern = disc(r)
-        k = kern.shape[0] // 2
-        if 2 * k + 1 > min(h, w):
-            continue
-        kf = kern.astype(np.float32)
-        area = float(kf.sum())
-        # Small pegs earn less each, so a pass of them needs less to be worth it.
-        min_pass_gain = base_pass_gain * r / r_max
-        for _ in range(cfg.max_passes_per_size):
-            if len(passes) >= cfg.max_passes:
-                break
-            noise = 1 + cfg.jitter * rng.standard_normal((h, w)).astype(np.float32)
-            best = None
-            for n in names:
-                # Mean error reduction over the disc for a peg centred here.
-                gain = cv2.filter2D(err - err_c[n], -1, kf,
-                                    borderType=cv2.BORDER_CONSTANT) / area
-                score = gain * noise
-                score[:k], score[-k:], score[:, :k], score[:, -k:] = 0, 0, 0, 0
-                holes = choose_holes(score, thresh, r, gap_px)
-                total = sum(float(gain[y, x]) for x, y in holes) * area
-                if holes and (best is None or total > best[0]):
-                    best = (total, n, holes)
-            if best is None or best[0] < min_pass_gain:
-                break
-            _, n, holes = best
-            holes = drill_order(holes, r)
-            for x, y in holes:
-                sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
-                err[sl][kern] = err_c[n][sl][kern]
-            frac = float(err.sum()) / err0
-            mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
-            passes.append(Pass(n, float(dia), mm, frac))
-            log(f"pass {len(passes):3d}: {n:7s} {dia:5.1f}mm  {len(holes):5d} pegs"
-                f"  error left {frac * 100:5.1f}%")
-    return passes
+    for rnd in range(int(round(g["rounds"]))):
+        for dia in sizes:
+            r = dia * cfg.px_per_mm / 2
+            kern = disc(r)
+            k = kern.shape[0] // 2
+            if 2 * k + 1 > min(h, w):
+                continue
+            kf = kern.astype(np.float32)
+            area = float(kf.sum())
+            thresh = base_thresh * (r / r_max) ** g["size_exp"] * g["round_decay"] ** rnd
+            # Small pegs earn less each, so a pass of them needs less to be worth it.
+            min_pass_gain = base_pass_gain * r / r_max * g["round_decay"] ** rnd
+            for _ in range(cfg.max_passes_per_size):
+                if len(passes) >= cfg.max_passes:
+                    break
+                noise = 1 + g["jitter"] * rng.standard_normal((h, w)).astype(np.float32)
+                best = None
+                for n in names:
+                    delta = err - err_c[n]
+                    if g["harm"] != 1:       # weigh pixels a peg would make worse
+                        delta = np.where(delta < 0, delta * g["harm"], delta)
+                    # Mean error reduction over the disc for a peg centred here.
+                    gain = cv2.filter2D(delta, -1, kf, borderType=cv2.BORDER_CONSTANT) / area
+                    score = gain * noise
+                    score[:k], score[-k:], score[:, :k], score[:, -k:] = 0, 0, 0, 0
+                    holes = choose_holes(score, thresh, r, gap_px)
+                    if not holes:
+                        continue
+                    total = sum(float(gain[y, x]) for x, y in holes) * area
+                    # pass_alpha 0 = pick the pass with most total gain,
+                    # 1 = the pass with the best gain per peg.
+                    key = total / len(holes) ** g["pass_alpha"]
+                    if best is None or key > best[0]:
+                        best = (key, n, holes, total)
+                if best is None or best[3] < min_pass_gain:
+                    break
+                _, n, holes, _ = best
+                holes = drill_order(holes, r)
+                rgb = hex_rgb(cfg.palette[n])
+                for x, y in holes:
+                    sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
+                    err[sl][kern] = err_c[n][sl][kern]
+                    canvas[sl][kern] = rgb
+                frac = float(err.sum()) / err0
+                mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
+                passes.append(Pass(n, float(dia), mm, frac))
+                log(f"pass {len(passes):3d}: {n:7s} {dia:5.1f}mm  {len(holes):5d} pegs"
+                    f"  error left {frac * 100:5.1f}%")
+    return passes, canvas
+
+
+# ---------------------------------------------------------------- fitness ---
+
+def perceived_error(target_rgb, canvas, cfg):
+    """How wrong the board looks, as a fraction of the bare board's error.
+
+    Half is the error seen close up, half the error seen from a distance
+    (both pictures blurred), so colour mixing by neighbouring pegs counts.
+    """
+    tgt, got = oklab(target_rgb), oklab(canvas)
+    bare = np.empty_like(tgt)
+    bare[:] = oklab(hex_rgb(WOOD))
+    sigma = cfg.board_width * cfg.px_per_mm / 200
+    blur = lambda a: cv2.GaussianBlur(a, (0, 0), sigma)
+    bt = blur(tgt)
+    mse = lambda a, b: float(((a - b) ** 2).sum(-1).mean())
+    return 0.5 * mse(got, tgt) / mse(bare, tgt) + 0.5 * mse(blur(got), bt) / mse(blur(bare), bt)
+
+
+def machine_hours(passes, sec_per_peg, sec_per_pass):
+    return (sum(len(p.holes) for p in passes) * sec_per_peg + len(passes) * sec_per_pass) / 3600
+
+
+def fitness(target_rgb, canvas, passes, cfg, sec_per_peg=4.0, sec_per_pass=60.0,
+            error_per_hour=0.001):
+    """Lower is better: perceived error plus machine time priced in error.
+
+    error_per_hour is the exchange rate: how much perceived error (as a
+    fraction, 0.001 = 0.1 percentage points) one more machine hour must buy.
+    """
+    e = perceived_error(target_rgb, canvas, cfg)
+    hrs = machine_hours(passes, sec_per_peg, sec_per_pass)
+    return e + error_per_hour * hrs, e, hrs
 
 
 # -------------------------------------------------------------- rendering ---
@@ -428,7 +497,8 @@ def main():
     ap.add_argument("--board-width", type=float, default=d.board_width, help="mm")
     ap.add_argument("--px-per-mm", type=float, default=d.px_per_mm, help="simulation resolution")
     ap.add_argument("--gap", type=float, default=d.gap, help="mm of wood kept between holes in a pass")
-    ap.add_argument("--jitter", type=float, default=d.jitter, help="randomness in hole choice")
+    ap.add_argument("--jitter", type=float, help="randomness in hole choice (default 0.15)")
+    ap.add_argument("--genes", help="JSON file of planner genes, e.g. written by evolve.py")
     ap.add_argument("--max-passes", type=int, default=d.max_passes)
     ap.add_argument("--seed", type=int, default=d.seed)
     ap.add_argument("--seconds", type=float, default=45, help="approximate video length")
@@ -442,7 +512,12 @@ def main():
 
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
-                 gap=a.gap, jitter=a.jitter, max_passes=a.max_passes, seed=a.seed)
+                 gap=a.gap, max_passes=a.max_passes, seed=a.seed)
+    if a.genes:
+        loaded = json.load(open(a.genes))
+        cfg.genes.update(loaded.get("genes", loaded))
+    if a.jitter is not None:
+        cfg.genes["jitter"] = a.jitter
     if a.palette:
         s = a.palette
         cfg.palette = json.loads(s if s.lstrip().startswith("{") else open(s).read())
@@ -457,10 +532,12 @@ def main():
     print(f"board {cfg.board_width:.0f} x {h / cfg.px_per_mm:.0f} mm, "
           f"sizes {', '.join(f'{s:.1f}' for s in peg_sizes(cfg))} mm, density {cfg.density}")
 
-    passes = plan(target, cfg)
+    passes, canvas = plan(target, cfg)
     if not passes:
         sys.exit("no pegs planned - try a higher --density")
-    print(f"{len(passes)} passes, {sum(len(p.holes) for p in passes)} pegs")
+    f, e, hrs = fitness(target, canvas, passes, cfg)
+    print(f"{len(passes)} passes, {sum(len(p.holes) for p in passes)} pegs, "
+          f"perceived error {e * 100:.2f}%, machine time {hrs:.1f} h, fitness {f * 100:.2f}")
 
     if a.plan:
         with open(a.plan, "w") as f:
