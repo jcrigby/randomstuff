@@ -17,7 +17,8 @@ most is run. Sizes go from largest to smallest, so big fields get filled first
 and later passes (often white) carve detail back in. `--jitter` mixes some
 randomness into the choice.
 
-Knobs: `--palette` (default original Crayola 8 + white), `--auto-palette N` (pick N
+Knobs: `--palette` (default original Crayola 8 + white), `--wood` (bare board colour, or
+`auto` to match the image's most common colour so that area stays unpegged), `--auto-palette N` (pick N
 colours from the image itself), `--density` (0..1),
 `--sizes`, `--min-dia`, `--max-dia`, `--board-width`, `--gap`, `--edge-margin` (mm of
 extra board around the picture that pegs may spill into and that is trimmed off

@@ -74,6 +74,7 @@ class Config:
     max_passes: int = 80
     max_passes_per_size: int = 30
     seed: int = 1
+    wood: str = WOOD            # colour of the bare board
     refine: bool = False        # nudge each hole's position and size after picking it
     sectors: bool = False       # pick one hole per grid cell instead of greedy packing
     sector_scale: float = 1.25  # grid cell side, in peg diameters
@@ -275,7 +276,7 @@ def error_maps(target_rgb, cfg):
     tgt = oklab(target_rgb)
     wgt = edge_weight(target_rgb.shape, cfg)
     err_c = {n: ((tgt - oklab(hex_rgb(c))) ** 2).sum(-1) * wgt for n, c in cfg.palette.items()}
-    return err_c, ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1) * wgt
+    return err_c, ((tgt - oklab(hex_rgb(cfg.wood))) ** 2).sum(-1) * wgt
 
 
 def to_px(p, cfg):
@@ -289,7 +290,7 @@ def simulate(passes, target_rgb, cfg):
     err_c, err = error_maps(target_rgb, cfg)
     err0 = float(err.sum())
     canvas = np.empty(target_rgb.shape, np.uint8)
-    canvas[:] = hex_rgb(WOOD)
+    canvas[:] = hex_rgb(cfg.wood)
     for p in passes:
         xy, r = to_px(p, cfg)
         kern = disc(r)
@@ -430,7 +431,7 @@ def plan(target_rgb, cfg, log=print):
     err_c, err = error_maps(target_rgb, cfg)
     err0 = float(err.sum())
     canvas = np.empty((h, w, 3), np.uint8)
-    canvas[:] = hex_rgb(WOOD)
+    canvas[:] = hex_rgb(cfg.wood)
 
     # density 0 -> only pegs that fix glaring errors; 1 -> nearly any gain.
     base_thresh = 0.03 * (0.01 ** cfg.density) * g["thresh_mul"]
@@ -577,7 +578,7 @@ def perceived_error(target_rgb, canvas, cfg):
     """
     tgt, got = oklab(target_rgb), oklab(canvas)
     bare = np.empty_like(tgt)
-    bare[:] = oklab(hex_rgb(WOOD))
+    bare[:] = oklab(hex_rgb(cfg.wood))
     sigma = cfg.board_width * cfg.px_per_mm / 200
     wgt = edge_weight(target_rgb.shape, cfg)
     # Blur the difference using only pixels inside the margin, so nothing in
@@ -607,8 +608,8 @@ def fitness(target_rgb, canvas, passes, cfg, sec_per_peg=4.0, sec_per_pass=60.0,
 
 # -------------------------------------------------------------- rendering ---
 
-def wood_texture(h, w, rng):
-    base = np.array(hex_rgb(WOOD), np.float32)
+def wood_texture(h, w, rng, color=WOOD):
+    base = np.array(hex_rgb(color), np.float32)
     grain = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32),
                              (0, 0), sigmaX=max(w / 12, 1), sigmaY=1.2)
     grain /= (np.abs(grain).max() + 1e-6)
@@ -640,7 +641,7 @@ class Renderer:
         self.bx = pad + (self.W - self.panel_w - 2 * pad - self.bw) // 2
         self.by = (self.H - self.bh) // 2
         self.mm = self.scale * cfg.px_per_mm          # render px per mm
-        self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed))
+        self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed), cfg.wood)
         tw2 = self.panel_w - 40
         m = trim_px(cfg)
         self.trim = int(round(m * self.scale))        # margin in render pixels
@@ -841,6 +842,8 @@ def main():
                                       "(default: original Crayola 8 + white)")
     ap.add_argument("--auto-palette", type=int, metavar="N",
                     help="pick N peg colours from the image itself instead of --palette")
+    ap.add_argument("--wood", help='bare board colour as #rrggbb, or "auto" to take the image\'s '
+                                   "most common colour so that area can stay unpegged")
     ap.add_argument("--density", type=float, default=d.density, help="0..1 (default %(default)s)")
     ap.add_argument("--sizes", type=int, default=d.n_sizes, help="number of distinct peg sizes")
     ap.add_argument("--min-dia", type=float, default=d.min_dia, help="smallest peg, mm")
@@ -890,6 +893,23 @@ def main():
     if a.auto_palette:
         cfg.palette = palette_from_image(src, a.auto_palette, cfg.seed)
         print("palette from image:", " ".join(cfg.palette))
+    if a.wood and a.wood != "auto":
+        cfg.wood = "#" + a.wood.lstrip("#")
+    if a.wood == "auto":
+        # palette_from_image lists colours by area, so its first is the commonest.
+        cfg.wood = next(iter(palette_from_image(src, a.auto_palette or 9, cfg.seed).values()))
+        print("board colour from image:", cfg.wood)
+    if a.wood:
+        # Peg colours almost identical to the board would only chase its grain.
+        # Fold them into one colour equal to the board, kept for covering
+        # pegs of other colours that spill onto the bare area.
+        wood_lab = oklab(hex_rgb(cfg.wood))
+        near = [n for n, c in cfg.palette.items()
+                if np.linalg.norm(oklab(hex_rgb(c)) - wood_lab) < 0.05]
+        if near:
+            cfg.palette = {n: c for n, c in cfg.palette.items() if n not in near}
+            cfg.palette[cfg.wood] = cfg.wood
+            print("palette colours folded into the board colour:", " ".join(near))
     target = fit_target(src, cfg)
     h, w = target.shape[:2]
     raw = (w / cfg.px_per_mm, h / cfg.px_per_mm)
