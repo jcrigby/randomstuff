@@ -61,3 +61,10 @@ so the result is never worse than the defaults on the training set.
   picture is unchanged.
 
 `compare.py --image a.png --image demo` scores the variants with the fitness function.
+- `--dt`: start with a distance-transform fill. Each pixel is snapped to its best
+  palette colour; within a colour's region the distance transform gives the largest
+  circle that fits at each point, so pegs are placed only where they fit, largest
+  size first. The usual error-driven passes then finish what is left.
+
+`evolve.py` accepts `--dt`, `--refine`, `--sectors`, `--compact` to tune the genes
+for that mode, and `--start genes.json` to continue from an earlier result.

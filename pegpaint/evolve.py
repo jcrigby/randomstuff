@@ -40,6 +40,9 @@ SPEC = {
     "size_curve": (0.4, 2.5, True, False),
     "rounds": (1, 3, False, True),
     "round_decay": (0.3, 1.0, False, False),
+    "dt_overhang": (0.0, 0.6, False, False),
+    "dt_min_new": (0.05, 0.9, False, False),
+    "dt_hug": (0.0, 0.5, False, False),
 }
 NAMES = list(SPEC)
 
@@ -129,11 +132,15 @@ def main():
         ap.add_argument("--" + k.replace("_", "-"), type=float, default=getattr(P.Config(), k))
     ap.add_argument("--sizes", type=int, default=P.Config().n_sizes)
     ap.add_argument("--max-passes", type=int, default=200)
+    for k in ("dt", "refine", "sectors", "compact"):
+        ap.add_argument("--" + k, action="store_true", help=f"evolve with the planner's --{k} mode on")
+    ap.add_argument("--start", help="JSON gene file to start from instead of the defaults")
     a = ap.parse_args()
 
     base = dict(density=a.density, n_sizes=a.sizes, min_dia=a.min_dia, max_dia=a.max_dia,
                 board_width=a.board_width, px_per_mm=a.px_per_mm, gap=a.gap,
-                max_passes=a.max_passes, seed=a.seed)
+                max_passes=a.max_passes, seed=a.seed,
+                dt=a.dt, refine=a.refine, sectors=a.sectors, compact=a.compact)
     opts = dict(sec_per_peg=a.sec_per_peg, sec_per_pass=a.sec_per_pass,
                 error_per_hour=a.error_per_hour)
     paths = a.image + a.holdout
@@ -144,9 +151,12 @@ def main():
     # spawn, not fork: OpenCV threads started in this process would deadlock forked workers
     with mp.get_context("spawn").Pool(initializer=_init, initargs=(images, base, opts)) as pool:
         default = dict(P.DEFAULT_GENES)
+        if a.start:
+            loaded = json.load(open(a.start))
+            default.update(loaded.get("genes", loaded))
         _, rows = evaluate(pool, [default], len(paths))
         base_row = rows[0]
-        table("before (default genes):", paths, base_row)
+        table("before (starting genes):", paths, base_row)
 
         # Start from the default plus random variations of it.
         pop = [default] + [from_unit(to_unit(default) + rng.normal(0, 2 * a.sigma, len(NAMES)))
@@ -179,6 +189,7 @@ def main():
     mean = lambda row, lo, hi: float(np.mean([r[0] for r in row[lo:hi]])) if hi > lo else None
     with open(a.out, "w") as f:
         json.dump({"genes": best, "fitness_settings": opts,
+                   "modes": [k for k in ("dt", "refine", "sectors", "compact") if getattr(a, k)],
                    "train": a.image, "holdout": a.holdout,
                    "train_fitness": {"before": mean(base_row, 0, n_train), "after": mean(rows[0], 0, n_train)},
                    "holdout_fitness": {"before": mean(base_row, n_train, len(paths)),

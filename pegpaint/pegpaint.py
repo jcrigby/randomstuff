@@ -49,6 +49,10 @@ DEFAULT_GENES = {
     "size_curve": 1.0,    # spacing of peg sizes between max and min
     "rounds": 1,          # times to sweep large->small through the sizes
     "round_decay": 0.6,   # threshold multiplier for each later round
+    # Used only by the distance-transform fill (--dt):
+    "dt_overhang": 0.15,  # fraction of its radius a peg may poke out of its colour region
+    "dt_min_new": 0.3,    # fraction of a peg's area that must be newly covered
+    "dt_hug": 0.1,        # preference for pegs that touch the region's edge
 }
 
 
@@ -69,6 +73,7 @@ class Config:
     sectors: bool = False       # pick one hole per grid cell instead of greedy packing
     sector_scale: float = 1.25  # grid cell side, in peg diameters
     compact: bool = False       # afterwards drop hidden pegs and merge passes
+    dt: bool = False            # start with a distance-transform fill of each colour region
     genes: dict = field(default_factory=lambda: dict(DEFAULT_GENES))
 
 
@@ -348,6 +353,7 @@ def plan(target_rgb, cfg, log=print):
                            kf=kern.astype(np.float32), area=float(kern.sum())))
     r_max = max(s["r"] for s in sz)
     passes = []
+    shown = np.full((h, w), 255, np.uint8)     # palette index visible at each pixel
 
     def gain_map(n, s):
         """Total error reduction for a peg of this colour and size at each centre."""
@@ -367,11 +373,48 @@ def plan(target_rgb, cfg, log=print):
             sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
             err[sl][kern] = err_c[n][sl][kern]
             canvas[sl][kern] = rgb
+            shown[sl][kern] = names.index(n)
         frac = float(err.sum()) / err0
         mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
         passes.append(Pass(n, s["dia"], mm, frac))
         log(f"pass {len(passes):3d}: {n:7s} {s['dia']:5.1f}mm  {len(holes):5d} pegs"
             f"  error left {frac * 100:5.1f}%")
+
+    if cfg.dt:
+        # Distance-transform fill. Snap every pixel to its best palette colour
+        # (or bare wood). Within one colour's region the distance transform is
+        # the radius of the largest circle centred there that stays inside the
+        # region, so it says directly which peg sizes fit where. Fill each
+        # region with pegs that fit, largest size first; the usual error-driven
+        # passes below then finish whatever this leaves.
+        labels = np.argmin(np.stack([err_c[n] for n in names] + [err]), 0).astype(np.uint8)
+        labels = cv2.medianBlur(labels, 5)            # drop speckle
+        regions = []
+        for ci in range(len(names)):
+            mask = labels == ci
+            if mask.sum() >= sz[-1]["area"]:
+                framed = np.pad(mask, 1).astype(np.uint8)    # board edge is a boundary too
+                dist = cv2.distanceTransform(framed, cv2.DIST_L2, 5)[1:-1, 1:-1]
+                regions.append((int(mask.sum()), ci, mask, dist))
+        regions.sort(key=lambda t: -t[0])
+        for s in sz:
+            r, k = s["r"], s["k"]
+            for _, ci, mask, dist in regions:
+                fits = dist >= r * (1 - g["dt_overhang"])
+                if not fits.any():
+                    continue
+                hug = 1 + g["dt_hug"] * np.clip(1 - (dist - r) / r, 0, 1)
+                for _ in range(3):
+                    if len(passes) >= cfg.max_passes:
+                        break
+                    todo = (mask & (shown != ci)).astype(np.float32)
+                    new = cv2.filter2D(todo, -1, s["kf"], borderType=cv2.BORDER_CONSTANT) / s["area"]
+                    new[:k], new[-k:], new[:, :k], new[:, -k:] = 0, 0, 0, 0
+                    holes = choose_holes(np.where(fits, new * hug, 0), g["dt_min_new"], r, gap_px)
+                    covered = sum(float(new[y, x]) for x, y in holes) * s["area"]
+                    if covered < max(1.5 * s["area"], 0.0005 * h * w):
+                        break
+                    apply(names[ci], s, holes)
 
     for rnd in range(int(round(g["rounds"]))):
         decay = g["round_decay"] ** rnd
@@ -688,6 +731,8 @@ def main():
                     help="nudge each hole's position and size after picking it")
     ap.add_argument("--sectors", action="store_true",
                     help="pick one hole per grid cell instead of greedy packing")
+    ap.add_argument("--dt", action="store_true",
+                    help="start with a distance-transform fill of each colour region")
     ap.add_argument("--compact", action="store_true",
                     help="afterwards drop hidden pegs and merge passes (same picture)")
     ap.add_argument("--seed", type=int, default=d.seed)
@@ -703,7 +748,7 @@ def main():
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
                  gap=a.gap, max_passes=a.max_passes, seed=a.seed,
-                 refine=a.refine, sectors=a.sectors, compact=a.compact)
+                 refine=a.refine, sectors=a.sectors, compact=a.compact, dt=a.dt)
     if a.genes:
         loaded = json.load(open(a.genes))
         cfg.genes.update(loaded.get("genes", loaded))
