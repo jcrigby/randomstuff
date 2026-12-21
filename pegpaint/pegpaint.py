@@ -244,6 +244,7 @@ class Renderer:
         self.counts = {n: 0 for n in cfg.palette}
         self.total = 0
         self.still_at, self.stills = {}, []   # peg count -> percent; captured boards
+        self.clean = None
         self.f_big, self.f_mid, self.f_sm = font(34, True), font(24), font(18)
 
     def _circle(self, img, x, y, r, color, thickness=-1):
@@ -260,12 +261,14 @@ class Renderer:
         rgb = hex_rgb(self.cfg.palette[name])
         x, y, r = x_mm * self.mm, y_mm * self.mm, dia * self.mm / 2
         rim = tuple(int(c * 0.72) for c in rgb)
-        self._circle(self.board, x, y, r, rim)
-        self._circle(self.board, x, y, max(r - max(1.0, r * 0.10), 0.5), rgb)
+        # self.clean is a pegs-only copy for stills: it never shows open holes.
+        for img in (self.board, self.clean) if self.clean is not None else (self.board,):
+            self._circle(img, x, y, r, rim)
+            self._circle(img, x, y, max(r - max(1.0, r * 0.10), 0.5), rgb)
         self.counts[name] += 1
         self.total += 1
         if self.total in self.still_at:
-            self.stills.append((self.still_at[self.total], self.total, self.board.copy()))
+            self.stills.append((self.still_at[self.total], self.total, self.clean.copy()))
 
     def frame(self, pass_i=None, phase="", done=0, err=1.0, head=None):
         img = np.full((self.H, self.W, 3), (24, 26, 30), np.uint8)
@@ -333,6 +336,7 @@ def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1
                  stills=None, still_step=10):
     rd = Renderer(target_rgb, cfg, passes, size)
     if stills:
+        rd.clean = rd.board.copy()
         total = sum(len(p.holes) for p in passes)
         for pct in sorted(set(range(still_step, 100, still_step)) | {100}):
             rd.still_at[max(1, math.ceil(total * pct / 100))] = pct

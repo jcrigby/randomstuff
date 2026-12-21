@@ -22,4 +22,4 @@ colours from the image itself), `--density` (0..1),
 `--sizes`, `--min-dia`, `--max-dia`, `--board-width`, `--gap`, `--max-passes`,
 `--seed`, `--seconds`. `--plan plan.json` writes the hole list per pass in mm;
 `--png` writes the finished board; `--stills DIR` saves the board at every 10% of
-the final peg count (`--still-step` to change) plus a contact sheet. See `--help`.
+the final peg count (`--still-step` to change) plus a contact sheet (stills show pegs only, never open holes). See `--help`.
