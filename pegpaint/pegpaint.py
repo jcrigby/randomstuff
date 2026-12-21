@@ -733,6 +733,15 @@ class Renderer:
         return np.asarray(pil)
 
 
+def render_board(target_rgb, cfg, passes, size=(1920, 1080)):
+    """The finished, trimmed board as an image, without making a video."""
+    rd = Renderer(target_rgb, cfg, passes, size)
+    for p in passes:
+        for x, y in p.holes:
+            rd.peg(x, y, p.dia, p.color)
+    return rd.trimmed(rd.board)
+
+
 def save_stills(stills, folder):
     """Write each captured board plus one labelled contact sheet."""
     import os

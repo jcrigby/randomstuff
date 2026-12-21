@@ -79,3 +79,17 @@ Two things keep pegs from being laid only to be covered again:
   earlier passes of the same colour and size where order allows
 
 The run summary reports how many pegs end fully hidden or under a quarter showing.
+
+## Tuning from human choices
+
+`prefer.py` learns from a person picking the best of a few candidates:
+
+    python3 prefer.py start --image a.png --image b.png --wood auto --genes genes.json
+    python3 prefer.py next        # writes prefs/round_N.png with candidates A-D
+    python3 prefer.py pick B      # records the choice
+
+The chosen candidate's genes become the parent of the next round. A small
+preference model (weights over error, machine time, wasted pegs, repair pegs and
+bare board lost) is fitted to the choices and used to screen a larger pool each
+round, so the candidates shown are already the promising ones. The current best
+genes are kept in `prefs/genes.json`.

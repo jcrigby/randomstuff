@@ -1,0 +1,18 @@
+{
+ "genes": {
+  "thresh_mul": 0.8478,
+  "pass_mul": 1.9837,
+  "size_exp": 0.357,
+  "harm": 0.9614,
+  "pass_alpha": 0.0529,
+  "jitter": 0.0,
+  "size_curve": 0.5775,
+  "rounds": 1,
+  "round_decay": 0.8705,
+  "prune": 0.6946,
+  "best_frac": 0.8571,
+  "dt_overhang": 0.065,
+  "dt_min_new": 0.3192,
+  "dt_hug": 0.0626
+ }
+}
