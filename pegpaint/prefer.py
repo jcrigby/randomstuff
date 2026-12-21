@@ -106,7 +106,7 @@ def fit_weights(rounds):
     data = [(np.array(r["z"]), r["shown"].index(r["choice"])) for r in rounds if r.get("choice") is not None]
     w = PRIOR.copy()
     for _ in range(2000):
-        grad = -0.1 * (w - PRIOR)
+        grad = -1.0 * (w - PRIOR)
         for z, c in data:
             s = -z @ w
             p = np.exp(s - s.max())
