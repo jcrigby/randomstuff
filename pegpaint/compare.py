@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--variant", action="append", choices=list(VARIANTS))
     a = ap.parse_args()
     d = P.Config()
-    images = load(a.image, dict(board_width=d.board_width, px_per_mm=d.px_per_mm), a.auto_palette)
+    images = load(a.image, {}, a.auto_palette)
     genes = dict(P.DEFAULT_GENES)
     if a.genes:
         loaded = json.load(open(a.genes))

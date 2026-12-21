@@ -66,7 +66,7 @@ class Config:
     board_width: float = 600.0  # mm
     px_per_mm: float = 1.0      # simulation resolution
     gap: float = 0.5            # mm of wood left between holes of one pass
-    edge_margin: float = 10.0   # mm strip along the board's outer edge that need not match
+    edge_margin: float = 24.0   # mm of extra board around the picture, trimmed off afterwards
     max_passes: int = 80
     max_passes_per_size: int = 30
     seed: int = 1
@@ -240,17 +240,30 @@ def refine(holes, si, sz, gmaps, thr_sum, gap_px):
 
 
 def edge_weight(shape, cfg):
-    """1 inside the board, 0 in the outer strip whose colour does not matter.
+    """1 over the picture, 0 over the trim margin around it.
 
-    Pegs must stay on the board, so only tiny ones can reach into the scallops
-    left along its edge. Not scoring that strip stops the planner spending
-    pegs to match the outer edge exactly.
+    The board is made larger than the picture by cfg.edge_margin on every
+    side and that strip is cut off afterwards. Nothing in it is scored, so
+    pegs along the picture's edge may hang out into it freely.
     """
     wgt = np.ones(shape[:2], np.float32)
-    m = int(round(cfg.edge_margin * cfg.px_per_mm))
-    if m > 0 and 2 * m < min(shape[:2]):
+    m = trim_px(cfg)
+    if m > 0:
         wgt[:m], wgt[-m:], wgt[:, :m], wgt[:, -m:] = 0, 0, 0, 0
     return wgt
+
+
+def fit_target(src_rgb, cfg):
+    """Scale a picture to the finished size and add the trim margin round it."""
+    w = int(round(cfg.board_width * cfg.px_per_mm))
+    h = int(round(w * src_rgb.shape[0] / src_rgb.shape[1]))
+    target = cv2.resize(src_rgb, (w, h), interpolation=cv2.INTER_AREA)
+    m = trim_px(cfg)
+    return cv2.copyMakeBorder(target, m, m, m, m, cv2.BORDER_REPLICATE) if m else target
+
+
+def trim_px(cfg):
+    return max(int(round(cfg.edge_margin * cfg.px_per_mm)), 0)
 
 
 def error_maps(target_rgb, cfg):
@@ -556,6 +569,10 @@ class Renderer:
         self.mm = self.scale * cfg.px_per_mm          # render px per mm
         self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed))
         tw2 = self.panel_w - 40
+        m = trim_px(cfg)
+        self.trim = int(round(m * self.scale))        # margin in render pixels
+        if m:
+            target_rgb, th, tw = target_rgb[m:-m, m:-m], th - 2 * m, tw - 2 * m
         self.thumb = Image.fromarray(target_rgb).resize(
             (tw2, int(tw2 * th / tw)), Image.LANCZOS)
         self.counts = {n: 0 for n in cfg.palette}
@@ -585,11 +602,23 @@ class Renderer:
         self.counts[name] += 1
         self.total += 1
         if self.total in self.still_at:
-            self.stills.append((self.still_at[self.total], self.total, self.clean.copy()))
+            self.stills.append((self.still_at[self.total], self.total, self.trimmed(self.clean).copy()))
 
-    def frame(self, pass_i=None, phase="", done=0, err=1.0, head=None):
+    def trimmed(self, board):
+        t = self.trim
+        return board[t:-t, t:-t] if t else board
+
+    def frame(self, pass_i=None, phase="", done=0, err=1.0, head=None, cut=False):
         img = np.full((self.H, self.W, 3), (24, 26, 30), np.uint8)
-        img[self.by:self.by + self.bh, self.bx:self.bx + self.bw] = self.board
+        t = self.trim
+        if cut:        # the finished piece, margin sawn off
+            img[self.by + t:self.by + self.bh - t, self.bx + t:self.bx + self.bw - t] = self.trimmed(self.board)
+        else:
+            img[self.by:self.by + self.bh, self.bx:self.bx + self.bw] = self.board
+            if t:      # trim line
+                cv2.rectangle(img, (self.bx + t, self.by + t),
+                              (self.bx + self.bw - t - 1, self.by + self.bh - t - 1),
+                              (255, 255, 255), 1, cv2.LINE_AA)
         if head is not None:
             hx, hy = int(self.bx + head[0] * self.mm), int(self.by + head[1] * self.mm)
             cv2.line(img, (hx, self.by), (hx, self.by + self.bh), (255, 255, 255), 1, cv2.LINE_AA)
@@ -683,7 +712,8 @@ def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1
                 write(rd.frame(i, phase, done, e, head=p.holes[done - 1] if 0 < done < n else None))
         err_prev = p.err_after
         log(f"rendered pass {i + 1}/{len(passes)}", end="\r")
-    final = rd.frame(err=err_prev)
+    write(rd.frame(err=err_prev), fps)           # the whole board, then trimmed
+    final = rd.frame(err=err_prev, cut=True)
     write(final, 3 * fps)                        # hold the finished piece
     ff.stdin.close()
     if ff.wait():
@@ -691,7 +721,7 @@ def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1
     log("")
     if stills and rd.stills:
         save_stills(rd.stills, stills)
-    return final, rd.board
+    return final, rd.trimmed(rd.board)
 
 
 # ------------------------------------------------------------------ demo ----
@@ -745,8 +775,9 @@ def main():
     ap.add_argument("--board-width", type=float, default=d.board_width, help="mm")
     ap.add_argument("--px-per-mm", type=float, default=d.px_per_mm, help="simulation resolution")
     ap.add_argument("--gap", type=float, default=d.gap, help="mm of wood kept between holes in a pass")
-    ap.add_argument("--edge-margin", type=float, default=d.edge_margin,
-                    help="mm strip along the board's outer edge that need not match (0 = match to the edge)")
+    ap.add_argument("--edge-margin", type=float,
+                    help="mm of extra board around the picture that pegs may spill into and that "
+                         "is trimmed off afterwards (default: half the largest peg; 0 = none)")
     ap.add_argument("--jitter", type=float, help="randomness in hole choice (default 0.15)")
     ap.add_argument("--genes", help="JSON file of planner genes, e.g. written by evolve.py")
     ap.add_argument("--max-passes", type=int, default=d.max_passes)
@@ -770,8 +801,9 @@ def main():
 
     cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
                  max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
-                 gap=a.gap, edge_margin=a.edge_margin, max_passes=a.max_passes, seed=a.seed,
+                 gap=a.gap, max_passes=a.max_passes, seed=a.seed,
                  refine=a.refine, sectors=a.sectors, compact=a.compact, dt=a.dt)
+    cfg.edge_margin = a.max_dia / 2 if a.edge_margin is None else max(a.edge_margin, 0)
     if a.genes:
         loaded = json.load(open(a.genes))
         cfg.genes.update(loaded.get("genes", loaded))
@@ -785,10 +817,11 @@ def main():
     if a.auto_palette:
         cfg.palette = palette_from_image(src, a.auto_palette, cfg.seed)
         print("palette from image:", " ".join(cfg.palette))
-    w = int(round(cfg.board_width * cfg.px_per_mm))
-    h = int(round(w * src.shape[0] / src.shape[1]))
-    target = cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA)
-    print(f"board {cfg.board_width:.0f} x {h / cfg.px_per_mm:.0f} mm, "
+    target = fit_target(src, cfg)
+    h, w = target.shape[:2]
+    raw = (w / cfg.px_per_mm, h / cfg.px_per_mm)
+    print(f"picture {raw[0] - 2 * cfg.edge_margin:.0f} x {raw[1] - 2 * cfg.edge_margin:.0f} mm on a "
+          f"{raw[0]:.0f} x {raw[1]:.0f} mm board ({cfg.edge_margin:.0f} mm trim margin), "
           f"sizes {', '.join(f'{s:.1f}' for s in peg_sizes(cfg))} mm, density {cfg.density}")
 
     passes, canvas = plan(target, cfg)
@@ -800,7 +833,7 @@ def main():
 
     if a.plan:
         with open(a.plan, "w") as f:
-            json.dump({"board_mm": [cfg.board_width, h / cfg.px_per_mm], "palette": cfg.palette,
+            json.dump({"board_mm": list(raw), "trim_margin_mm": cfg.edge_margin, "palette": cfg.palette,
                        "passes": [{"color": p.color, "dia_mm": round(p.dia, 2),
                                    "holes_mm": np.round(p.holes, 2).tolist()} for p in passes]}, f)
     _, board = render_video(target, cfg, passes, a.out, a.fps, a.seconds,

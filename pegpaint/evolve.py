@@ -92,14 +92,12 @@ def evaluate(pool, population, n_images):
 
 
 def load(paths, base, n_colors):
+    cfg = P.Config(**base)
     out = []
     for p in paths:
         src = P.demo_image() if p == "demo" else np.asarray(Image.open(p).convert("RGB"))
-        w = int(round(base["board_width"] * base["px_per_mm"]))
-        h = int(round(w * src.shape[0] / src.shape[1]))
-        target = cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA)
         pal = P.palette_from_image(src, n_colors) if n_colors else dict(P.CRAYOLA_8_PLUS_WHITE)
-        out.append((target, pal))
+        out.append((P.fit_target(src, cfg), pal))
     return out
 
 
