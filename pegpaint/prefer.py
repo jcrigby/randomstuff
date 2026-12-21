@@ -45,7 +45,7 @@ LETTERS = "ABCDEFGH"
 
 def setup(spec):
     """Config and target for one picture description {path, colors, wood}."""
-    src = P.demo_image() if spec["path"] == "demo" else np.asarray(Image.open(spec["path"]).convert("RGB"))
+    src = P.demo_image() if spec["path"] == "demo" else P.load_image(spec["path"])
     cfg = P.Config(max_passes=200)
     pal = P.palette_from_image(src, spec["colors"]) if spec["colors"] else dict(P.CRAYOLA_8_PLUS_WHITE)
     if spec.get("wood"):

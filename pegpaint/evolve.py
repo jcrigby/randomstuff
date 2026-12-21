@@ -97,7 +97,7 @@ def load(paths, base, n_colors):
     cfg = P.Config(**base)
     out = []
     for p in paths:
-        src = P.demo_image() if p == "demo" else np.asarray(Image.open(p).convert("RGB"))
+        src = P.demo_image() if p == "demo" else P.load_image(p)
         pal = P.palette_from_image(src, n_colors) if n_colors else dict(P.CRAYOLA_8_PLUS_WHITE)
         out.append((P.fit_target(src, cfg), pal))
     return out

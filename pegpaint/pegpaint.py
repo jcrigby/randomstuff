@@ -808,6 +808,19 @@ def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1
     return final, rd.trimmed(rd.board)
 
 
+def load_image(path, width=1600):
+    """Read a picture as RGB. SVG files are drawn at the given pixel width."""
+    if path.lower().endswith(".svg"):
+        try:
+            import cairosvg
+        except ImportError:
+            sys.exit("reading SVG needs the cairosvg package: pip install cairosvg")
+        import io
+        png = cairosvg.svg2png(url=path, output_width=width, background_color="white")
+        return np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+    return np.asarray(Image.open(path).convert("RGB"))
+
+
 # ------------------------------------------------------------------ demo ----
 
 def demo_image(w=800, h=600):
@@ -846,7 +859,7 @@ def demo_image(w=800, h=600):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     d = Config()
-    ap.add_argument("--image", help="target picture (default: built-in demo scene)")
+    ap.add_argument("--image", help="target picture, bitmap or SVG (default: built-in demo scene)")
     ap.add_argument("-o", "--out", default="pegpaint.mp4")
     ap.add_argument("--palette", help='JSON file or string {"name": "#rrggbb", ...} '
                                       "(default: original Crayola 8 + white)")
@@ -903,7 +916,7 @@ def main():
         s = a.palette
         cfg.palette = json.loads(s if s.lstrip().startswith("{") else open(s).read())
 
-    src = np.asarray(Image.open(a.image).convert("RGB")) if a.image else demo_image()
+    src = load_image(a.image) if a.image else demo_image()
     if a.auto_palette:
         cfg.palette = palette_from_image(src, a.auto_palette, cfg.seed)
         print("palette from image:", " ".join(cfg.palette))
