@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Peg painter simulator.
+
+Simulates a machine that paints a picture on a wooden board by drilling holes
+and poking coloured pegs into them, and renders the process as an mp4.
+
+Rules the planner obeys:
+  * every pass uses exactly one colour and one peg size
+  * holes within a pass never intersect (later passes may drill through
+    earlier pegs, e.g. white over a big colour field to bring back background)
+
+Holes are not placed at random: for each candidate pass the planner scores
+every possible hole centre by how much it would reduce the error against the
+target picture, then takes the best non-intersecting ones.
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+# The original 1903 Crayola eight, plus white.
+CRAYOLA_8_PLUS_WHITE = {
+    "red": "#EE204D",
+    "orange": "#FF7538",
+    "yellow": "#FCE883",
+    "green": "#1CAC78",
+    "blue": "#1F75FE",
+    "violet": "#926EAE",
+    "brown": "#B4674D",
+    "black": "#232323",
+    "white": "#FFFFFF",
+}
+WOOD = "#D9B88A"
+
+
+@dataclass
+class Config:
+    palette: dict = field(default_factory=lambda: dict(CRAYOLA_8_PLUS_WHITE))
+    density: float = 0.6        # 0..1: how small an improvement still earns a peg
+    n_sizes: int = 4            # number of distinct peg diameters
+    min_dia: float = 6.0        # mm
+    max_dia: float = 48.0       # mm
+    board_width: float = 600.0  # mm
+    px_per_mm: float = 1.0      # simulation resolution
+    gap: float = 0.5            # mm of wood left between holes of one pass
+    jitter: float = 0.15        # randomness mixed into hole choice
+    max_passes: int = 80
+    max_passes_per_size: int = 30
+    seed: int = 1
+
+
+@dataclass
+class Pass:
+    color: str
+    dia: float          # mm
+    holes: np.ndarray   # (n, 2) x, y in mm, in drilling order
+    err_after: float    # remaining error, fraction of the bare board's
+
+
+# ---------------------------------------------------------------- colour ----
+
+def hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def oklab(rgb):
+    """sRGB uint8 (..., 3) -> OKLab float32, a perceptually even space."""
+    c = np.asarray(rgb, np.float32) / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    m1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929],
+                   [0.2119034982, 0.6806995451, 0.1073969566],
+                   [0.0883024619, 0.2817188376, 0.6299787005]], np.float32)
+    m2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468],
+                   [1.9779984951, -2.4285922050, 0.4505937099],
+                   [0.0259040371, 0.7827717662, -0.8086757660]], np.float32)
+    return np.cbrt(c @ m1.T) @ m2.T
+
+
+# --------------------------------------------------------------- planner ----
+
+def disc(r):
+    k = int(math.ceil(r))
+    y, x = np.mgrid[-k:k + 1, -k:k + 1]
+    return (x * x + y * y <= r * r)
+
+
+def peg_sizes(cfg):
+    if cfg.n_sizes <= 1:
+        return [cfg.max_dia]
+    return list(np.geomspace(cfg.max_dia, cfg.min_dia, cfg.n_sizes))
+
+
+def choose_holes(score, thresh, r, gap_px):
+    """Greedy pick of best-scoring centres whose discs do not intersect."""
+    h, w = score.shape
+    ys, xs = np.nonzero(score > thresh)
+    if len(ys) == 0:
+        return []
+    order = np.argsort(-score[ys, xs], kind="stable")
+    ys, xs = ys[order], xs[order]
+    excl = disc(2 * r + gap_px)   # centres closer than this would intersect
+    k = excl.shape[0] // 2
+    blocked = np.zeros((h, w), bool)
+    out = []
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        if blocked[y, x]:
+            continue
+        out.append((x, y))
+        y0, y1, x0, x1 = max(y - k, 0), min(y + k + 1, h), max(x - k, 0), min(x + k + 1, w)
+        blocked[y0:y1, x0:x1] |= excl[y0 - y + k:y1 - y + k, x0 - x + k:x1 - x + k]
+    return out
+
+
+def drill_order(holes, r):
+    """Serpentine ordering so the simulated head sweeps instead of hopping."""
+    if not holes:
+        return holes
+    band = max(4 * r, 1)
+    return sorted(holes, key=lambda p: (int(p[1] // band),
+                                        p[0] if int(p[1] // band) % 2 == 0 else -p[0]))
+
+
+def plan(target_rgb, cfg, log=print):
+    """target_rgb: (H, W, 3) uint8 at simulation resolution. Returns [Pass]."""
+    rng = np.random.default_rng(cfg.seed)
+    h, w = target_rgb.shape[:2]
+    tgt = oklab(target_rgb)
+    names = list(cfg.palette)
+    # Per-pixel squared error if that pixel were covered by each colour.
+    err_c = {n: ((tgt - oklab(hex_rgb(cfg.palette[n]))) ** 2).sum(-1) for n in names}
+    err = ((tgt - oklab(hex_rgb(WOOD))) ** 2).sum(-1)   # bare board
+    err0 = float(err.sum())
+
+    # density 0 -> only pegs that fix glaring errors; 1 -> nearly any gain.
+    thresh = 0.03 * (0.01 ** cfg.density)
+    base_pass_gain = err0 * 0.004 * (0.05 ** cfg.density)
+    r_max = max(peg_sizes(cfg)) * cfg.px_per_mm / 2
+    gap_px = cfg.gap * cfg.px_per_mm
+    passes = []
+
+    for dia in peg_sizes(cfg):
+        r = dia * cfg.px_per_mm / 2
+        kern = disc(r)
+        k = kern.shape[0] // 2
+        if 2 * k + 1 > min(h, w):
+            continue
+        kf = kern.astype(np.float32)
+        area = float(kf.sum())
+        # Small pegs earn less each, so a pass of them needs less to be worth it.
+        min_pass_gain = base_pass_gain * r / r_max
+        for _ in range(cfg.max_passes_per_size):
+            if len(passes) >= cfg.max_passes:
+                break
+            noise = 1 + cfg.jitter * rng.standard_normal((h, w)).astype(np.float32)
+            best = None
+            for n in names:
+                # Mean error reduction over the disc for a peg centred here.
+                gain = cv2.filter2D(err - err_c[n], -1, kf,
+                                    borderType=cv2.BORDER_CONSTANT) / area
+                score = gain * noise
+                score[:k], score[-k:], score[:, :k], score[:, -k:] = 0, 0, 0, 0
+                holes = choose_holes(score, thresh, r, gap_px)
+                total = sum(float(gain[y, x]) for x, y in holes) * area
+                if holes and (best is None or total > best[0]):
+                    best = (total, n, holes)
+            if best is None or best[0] < min_pass_gain:
+                break
+            _, n, holes = best
+            holes = drill_order(holes, r)
+            for x, y in holes:
+                sl = (slice(y - k, y + k + 1), slice(x - k, x + k + 1))
+                err[sl][kern] = err_c[n][sl][kern]
+            frac = float(err.sum()) / err0
+            mm = (np.array(holes, np.float32) + 0.5) / cfg.px_per_mm
+            passes.append(Pass(n, float(dia), mm, frac))
+            log(f"pass {len(passes):3d}: {n:7s} {dia:5.1f}mm  {len(holes):5d} pegs"
+                f"  error left {frac * 100:5.1f}%")
+    return passes
+
+
+# -------------------------------------------------------------- rendering ---
+
+def wood_texture(h, w, rng):
+    base = np.array(hex_rgb(WOOD), np.float32)
+    grain = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32),
+                             (0, 0), sigmaX=max(w / 12, 1), sigmaY=1.2)
+    grain /= (np.abs(grain).max() + 1e-6)
+    y = np.linspace(0, 1, h, dtype=np.float32)[:, None]
+    rings = 0.5 * np.sin(y * 70 + 6 * cv2.GaussianBlur(grain, (0, 0), 8))
+    shade = 1 + 0.10 * grain + 0.035 * rings
+    return np.clip(base[None, None] * shade[..., None], 0, 255).astype(np.uint8)
+
+
+def font(size, bold=False):
+    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans%s.ttf" % ("-Bold" if bold else "")
+    try:
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+class Renderer:
+    SHIFT = 4   # sub-pixel bits for anti-aliased circles
+
+    def __init__(self, target_rgb, cfg, passes, size=(1920, 1080)):
+        self.cfg, self.passes = cfg, passes
+        self.W, self.H = size
+        self.panel_w = int(self.W * 0.25)
+        th, tw = target_rgb.shape[:2]
+        pad = 30
+        self.scale = min((self.W - self.panel_w - 2 * pad) / tw, (self.H - 2 * pad) / th)
+        self.bw, self.bh = int(tw * self.scale), int(th * self.scale)
+        self.bx = pad + (self.W - self.panel_w - 2 * pad - self.bw) // 2
+        self.by = (self.H - self.bh) // 2
+        self.mm = self.scale * cfg.px_per_mm          # render px per mm
+        self.board = wood_texture(self.bh, self.bw, np.random.default_rng(cfg.seed))
+        tw2 = self.panel_w - 40
+        self.thumb = Image.fromarray(target_rgb).resize(
+            (tw2, int(tw2 * th / tw)), Image.LANCZOS)
+        self.counts = {n: 0 for n in cfg.palette}
+        self.total = 0
+        self.f_big, self.f_mid, self.f_sm = font(34, True), font(24), font(18)
+
+    def _circle(self, img, x, y, r, color, thickness=-1):
+        s = 1 << self.SHIFT
+        cv2.circle(img, (int(round(x * s)), int(round(y * s))), int(round(r * s)),
+                   color, thickness, cv2.LINE_AA, self.SHIFT)
+
+    def hole(self, x_mm, y_mm, dia):
+        x, y, r = x_mm * self.mm, y_mm * self.mm, dia * self.mm / 2
+        self._circle(self.board, x, y, r, (38, 24, 14))
+        self._circle(self.board, x + r * 0.12, y + r * 0.12, r * 0.8, (20, 12, 7))
+
+    def peg(self, x_mm, y_mm, dia, name):
+        rgb = hex_rgb(self.cfg.palette[name])
+        x, y, r = x_mm * self.mm, y_mm * self.mm, dia * self.mm / 2
+        rim = tuple(int(c * 0.72) for c in rgb)
+        self._circle(self.board, x, y, r, rim)
+        self._circle(self.board, x, y, max(r - max(1.0, r * 0.10), 0.5), rgb)
+        self.counts[name] += 1
+        self.total += 1
+
+    def frame(self, pass_i=None, phase="", done=0, err=1.0, head=None):
+        img = np.full((self.H, self.W, 3), (24, 26, 30), np.uint8)
+        img[self.by:self.by + self.bh, self.bx:self.bx + self.bw] = self.board
+        if head is not None:
+            hx, hy = int(self.bx + head[0] * self.mm), int(self.by + head[1] * self.mm)
+            cv2.line(img, (hx, self.by), (hx, self.by + self.bh), (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.line(img, (self.bx, hy), (self.bx + self.bw, hy), (255, 255, 255), 1, cv2.LINE_AA)
+        pil = Image.fromarray(img)
+        d = ImageDraw.Draw(pil)
+        x = self.W - self.panel_w + 10
+        y = 30
+        d.text((x, y), "PEG PAINTER", font=self.f_big, fill=(240, 240, 240)); y += 56
+        d.text((x, y), "target", font=self.f_sm, fill=(150, 150, 150)); y += 26
+        pil.paste(self.thumb, (x, y)); y += self.thumb.height + 28
+        if pass_i is not None:
+            p = self.passes[pass_i]
+            d.text((x, y), f"Pass {pass_i + 1} / {len(self.passes)}",
+                   font=self.f_mid, fill=(240, 240, 240)); y += 38
+            d.rounded_rectangle((x, y, x + 44, y + 44), 6, fill=hex_rgb(self.cfg.palette[p.color]),
+                                outline=(90, 90, 90))
+            d.text((x + 58, y - 2), p.color, font=self.f_mid, fill=(240, 240, 240))
+            d.text((x + 58, y + 26), f"\u2300 {p.dia:.1f} mm", font=self.f_sm, fill=(170, 170, 170))
+            y += 60
+            d.text((x, y), f"{phase}  {done} / {len(p.holes)}", font=self.f_mid,
+                   fill=(255, 200, 90) if phase == "drilling" else (140, 220, 160))
+            y += 44
+        else:
+            y += 142
+        d.text((x, y), f"pegs placed: {self.total}", font=self.f_mid, fill=(240, 240, 240)); y += 34
+        d.text((x, y), f"error left: {err * 100:.1f}%", font=self.f_mid, fill=(240, 240, 240)); y += 48
+        top = max(max(self.counts.values()), 1)
+        bar_w = self.panel_w - 190
+        for n, hx in self.cfg.palette.items():
+            d.rectangle((x, y + 3, x + 18, y + 21), fill=hex_rgb(hx), outline=(90, 90, 90))
+            d.text((x + 28, y), n, font=self.f_sm, fill=(190, 190, 190))
+            bw = int(bar_w * self.counts[n] / top)
+            if bw:
+                d.rectangle((x + 100, y + 6, x + 100 + bw, y + 18), fill=hex_rgb(hx))
+            d.text((x + 106 + bw, y), str(self.counts[n]), font=self.f_sm, fill=(150, 150, 150))
+            y += 28
+        return np.asarray(pil)
+
+
+def render_video(target_rgb, cfg, passes, out, fps=30, seconds=45, size=(1920, 1080), log=print):
+    rd = Renderer(target_rgb, cfg, passes, size)
+    ff = subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart", out],
+        stdin=subprocess.PIPE)
+    write = lambda f, n=1: [ff.stdin.write(f.tobytes()) for _ in range(n)]
+
+    write(rd.frame(), fps)                       # one second of bare board
+    # Share the running time between passes: busier passes get more frames.
+    weights = [math.sqrt(len(p.holes)) + 2 for p in passes]
+    budget = max(seconds - 4, 1) * fps
+    err_prev = 1.0
+    for i, p in enumerate(passes):
+        nf = max(2, round(budget * weights[i] / sum(weights) / 2))   # frames per phase
+        n = len(p.holes)
+        for phase in ("drilling", "pegging"):
+            done = 0
+            for f in range(1, nf + 1):
+                upto = round(n * f / nf)
+                for x, y in p.holes[done:upto]:
+                    rd.hole(x, y, p.dia) if phase == "drilling" else rd.peg(x, y, p.dia, p.color)
+                done = upto
+                e = err_prev if phase == "drilling" else err_prev + (p.err_after - err_prev) * done / n
+                write(rd.frame(i, phase, done, e, head=p.holes[done - 1] if 0 < done < n else None))
+        err_prev = p.err_after
+        log(f"rendered pass {i + 1}/{len(passes)}", end="\r")
+    final = rd.frame(err=err_prev)
+    write(final, 3 * fps)                        # hold the finished piece
+    ff.stdin.close()
+    if ff.wait():
+        sys.exit("ffmpeg failed")
+    log("")
+    return final, rd.board
+
+
+# ------------------------------------------------------------------ demo ----
+
+def demo_image(w=800, h=600):
+    """A simple sunset scene, used when no --image is given."""
+    img = np.zeros((h, w, 3), np.uint8)
+    hz = int(h * 0.58)
+    t = np.linspace(0, 1, hz)[:, None, None]
+    sky = (1 - t) * np.array([40, 90, 230]) + t * np.array([255, 150, 60])
+    img[:hz] = sky
+    cv2.circle(img, (int(w * 0.62), int(h * 0.44)), int(h * 0.13), (252, 232, 131), -1, cv2.LINE_AA)
+    for cx, cy, s in [(0.2, 0.16, 1.0), (0.78, 0.12, 0.7), (0.45, 0.26, 0.5)]:
+        for dx, dy, r in [(-0.05, 0, 0.035), (0, -0.012, 0.05), (0.055, 0.004, 0.038)]:
+            cv2.circle(img, (int(w * (cx + dx * s)), int(h * (cy + dy * s))), int(h * r * s * 1.3),
+                       (255, 255, 255), -1, cv2.LINE_AA)
+    xs = np.arange(w)
+    far = hz - (h * 0.10 * (0.6 + 0.4 * np.sin(xs / w * 7 + 1))).astype(int)
+    for x in xs:
+        img[far[x]:hz, x] = (146, 110, 174)
+    img[hz:] = (31, 117, 254)
+    for i in range(14):                         # sun glints on the water
+        y = hz + 8 + i * int(h * 0.028)
+        half = int(w * (0.03 + 0.012 * i))
+        cv2.line(img, (int(w * 0.62) - half, y), (int(w * 0.62) + half, y), (255, 190, 90), 3, cv2.LINE_AA)
+    near = h - (h * 0.20 * (0.55 + 0.45 * np.sin(xs / w * 4 + 4))).astype(int)
+    for x in xs:
+        img[near[x]:, x] = (28, 172, 120)
+    tx, ty = int(w * 0.17), near[int(w * 0.17)] + 10   # a tree
+    cv2.rectangle(img, (tx - 9, ty - int(h * 0.30)), (tx + 9, ty), (120, 70, 50), -1)
+    for dx, dy, r in [(0, -0.36, 0.11), (-0.07, -0.30, 0.08), (0.07, -0.30, 0.08)]:
+        cv2.circle(img, (tx + int(w * dx), ty + int(h * dy)), int(h * r), (35, 35, 35), -1, cv2.LINE_AA)
+    return img
+
+
+# ------------------------------------------------------------------- main ---
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    d = Config()
+    ap.add_argument("--image", help="target picture (default: built-in demo scene)")
+    ap.add_argument("-o", "--out", default="pegpaint.mp4")
+    ap.add_argument("--palette", help='JSON file or string {"name": "#rrggbb", ...} '
+                                      "(default: original Crayola 8 + white)")
+    ap.add_argument("--density", type=float, default=d.density, help="0..1 (default %(default)s)")
+    ap.add_argument("--sizes", type=int, default=d.n_sizes, help="number of distinct peg sizes")
+    ap.add_argument("--min-dia", type=float, default=d.min_dia, help="smallest peg, mm")
+    ap.add_argument("--max-dia", type=float, default=d.max_dia, help="largest peg, mm")
+    ap.add_argument("--board-width", type=float, default=d.board_width, help="mm")
+    ap.add_argument("--px-per-mm", type=float, default=d.px_per_mm, help="simulation resolution")
+    ap.add_argument("--gap", type=float, default=d.gap, help="mm of wood kept between holes in a pass")
+    ap.add_argument("--jitter", type=float, default=d.jitter, help="randomness in hole choice")
+    ap.add_argument("--max-passes", type=int, default=d.max_passes)
+    ap.add_argument("--seed", type=int, default=d.seed)
+    ap.add_argument("--seconds", type=float, default=45, help="approximate video length")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--plan", help="also write the hole list (JSON) for the machine")
+    ap.add_argument("--png", help="also write the finished board as an image")
+    a = ap.parse_args()
+
+    cfg = Config(density=min(max(a.density, 0), 1), n_sizes=a.sizes, min_dia=a.min_dia,
+                 max_dia=a.max_dia, board_width=a.board_width, px_per_mm=a.px_per_mm,
+                 gap=a.gap, jitter=a.jitter, max_passes=a.max_passes, seed=a.seed)
+    if a.palette:
+        s = a.palette
+        cfg.palette = json.loads(s if s.lstrip().startswith("{") else open(s).read())
+
+    src = np.asarray(Image.open(a.image).convert("RGB")) if a.image else demo_image()
+    w = int(round(cfg.board_width * cfg.px_per_mm))
+    h = int(round(w * src.shape[0] / src.shape[1]))
+    target = cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA)
+    print(f"board {cfg.board_width:.0f} x {h / cfg.px_per_mm:.0f} mm, "
+          f"sizes {', '.join(f'{s:.1f}' for s in peg_sizes(cfg))} mm, density {cfg.density}")
+
+    passes = plan(target, cfg)
+    if not passes:
+        sys.exit("no pegs planned - try a higher --density")
+    print(f"{len(passes)} passes, {sum(len(p.holes) for p in passes)} pegs")
+
+    if a.plan:
+        with open(a.plan, "w") as f:
+            json.dump({"board_mm": [cfg.board_width, h / cfg.px_per_mm], "palette": cfg.palette,
+                       "passes": [{"color": p.color, "dia_mm": round(p.dia, 2),
+                                   "holes_mm": np.round(p.holes, 2).tolist()} for p in passes]}, f)
+    _, board = render_video(target, cfg, passes, a.out, a.fps, a.seconds)
+    if a.png:
+        Image.fromarray(board).save(a.png)
+    print("wrote", a.out)
+
+
+if __name__ == "__main__":
+    main()
