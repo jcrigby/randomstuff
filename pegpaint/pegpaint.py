@@ -493,11 +493,14 @@ def perceived_error(target_rgb, canvas, cfg):
     bare = np.empty_like(tgt)
     bare[:] = oklab(hex_rgb(WOOD))
     sigma = cfg.board_width * cfg.px_per_mm / 200
-    blur = lambda a: cv2.GaussianBlur(a, (0, 0), sigma)
-    bt = blur(tgt)
     wgt = edge_weight(target_rgb.shape, cfg)
-    mse = lambda a, b: float((((a - b) ** 2).sum(-1) * wgt).mean())
-    return 0.5 * mse(got, tgt) / mse(bare, tgt) + 0.5 * mse(blur(got), bt) / mse(blur(bare), bt)
+    # Blur the difference using only pixels inside the margin, so nothing in
+    # the unscored edge strip leaks into the score.
+    norm = np.maximum(cv2.GaussianBlur(wgt, (0, 0), sigma), 1e-6)[..., None]
+    blur = lambda d: cv2.GaussianBlur(d * wgt[..., None], (0, 0), sigma) / norm
+    mse = lambda d: float(((d ** 2).sum(-1) * wgt).mean())
+    return (0.5 * mse(got - tgt) / mse(bare - tgt)
+            + 0.5 * mse(blur(got - tgt)) / mse(blur(bare - tgt)))
 
 
 def machine_hours(passes, sec_per_peg, sec_per_pass):
