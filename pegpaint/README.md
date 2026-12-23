@@ -108,3 +108,20 @@ front) to the plan file, and lists how many wafers each billet (colour x size)
 must yield. Knobs: `--discs-mm`, `--colours`, `--min-visible`, `--wafer-mm`,
 `--kerf-mm`, `--width-mm`. The head and leaf detection is tuned for a
 blue/purple flower with green leaves.
+
+## Picture billet on a rotary axis
+
+`billet.py` plans a billet whose cross-section is the picture, built by adding
+and cutting on a CNC with a 4th axis: cut the body to its outline, mill the
+mating face of the next piece into an oversize blank on the bed, glue it on,
+cut away the waste, repeat.
+
+    python3 billet.py --image pics/blossom.png -o billet.mp4 --plan billet.json
+
+It splits the picture into pieces, chooses a build order, and simulates each
+cut in cross-section with a flat end mill (`--cutter-mm`). A piece is flagged
+when the cutter cannot clear the waste round it or its mating face cannot be
+milled from one side. Pieces glued in the same round never touch. Outputs: the
+mp4, `*_rounds.png` (a still per round), `*_pieces.png` (numbered pieces) and
+the JSON plan. Other knobs: `--diameter-mm`, `--blank-mm`, `--tolerance-mm2`,
+`--start centre|edge|N`, `--one-at-a-time`, `--edge` (piece-splitting sensitivity).
