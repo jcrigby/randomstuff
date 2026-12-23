@@ -93,3 +93,18 @@ preference model (weights over error, machine time, wasted pegs, repair pegs and
 bare board lost) is fitted to the choices and used to screen a larger pool each
 round, so the candidates shown are already the promising ones. The current best
 genes are kept in `prefs/genes.json`.
+
+## Floret discs (billet wafers)
+
+`florets.py` lays out a flower head as round patterned wafers instead of plain
+pegs. Each disc is a slice of a round billet: four petal dowels and a centre
+dowel in tinted resin. Discs sit in drilled flat-bottomed recesses and may
+overlap, later ones cutting into earlier ones.
+
+    python3 florets.py --image pics/hydrangea.png -o florets.png --plan florets.json
+
+It prints the position of every disc, writes them in drilling order (back to
+front) to the plan file, and lists how many wafers each billet (colour x size)
+must yield. Knobs: `--discs-mm`, `--colours`, `--min-visible`, `--wafer-mm`,
+`--kerf-mm`, `--width-mm`. The head and leaf detection is tuned for a
+blue/purple flower with green leaves.
