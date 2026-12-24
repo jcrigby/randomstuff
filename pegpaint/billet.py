@@ -68,6 +68,87 @@ def segment(rgb, edge):
     return lbl
 
 
+SHAPES = {"path", "rect", "circle", "ellipse", "polygon", "polyline"}
+NOT_DRAWN = {"defs", "clipPath", "mask", "symbol", "pattern", "marker", "linearGradient", "radialGradient"}
+
+
+def svg_pieces(path, width):
+    """Read the pieces straight from an SVG: every filled shape is one piece, and where
+    shapes overlap the one drawn later wins, as on screen. Returns (picture, label map)."""
+    import io
+    import xml.etree.ElementTree as ET
+    try:
+        import cairosvg
+    except ImportError:
+        raise SystemExit("reading SVG needs the cairosvg package: pip install cairosvg")
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    draw = lambda data: np.asarray(Image.open(io.BytesIO(cairosvg.svg2png(
+        bytestring=data, output_width=width, background_color="white"))).convert("RGB"))
+    rgb = draw(open(path, "rb").read())
+    root = ET.parse(path).getroot()
+    count = 0
+
+    def walk(el):
+        nonlocal count
+        tag = el.tag.split("}")[-1]
+        if tag in NOT_DRAWN:
+            return
+        if tag in SHAPES:
+            style = el.get("style", "") + ";" + el.get("fill", "")
+            if "fill:none" in style.replace(" ", "") or el.get("fill") == "none":
+                el.set("style", "display:none")          # an outline only: not a piece
+                return
+            count += 1                                   # give the shape a colour that encodes its number
+            code = "#%06x" % (count * 37)
+            el.set("style", f"fill:{code};stroke:none;opacity:1;fill-opacity:1;filter:none")
+            el.set("shape-rendering", "crispEdges")
+        for child in el:
+            walk(child)
+
+    walk(root)
+    ids = draw(ET.tostring(root)).astype(np.int64)
+    code = (ids[..., 0] << 16) | (ids[..., 1] << 8) | ids[..., 2]
+    lbl = np.where((code % 37 == 0) & (code // 37 <= count), code // 37, -1).astype(np.int32)
+    lbl[code == 0xFFFFFF] = 0
+    # a shape that reaches all four corners is the background, not a piece
+    for i in np.unique(lbl):
+        if i > 0 and all(lbl[y, x] == i for y in (0, -1) for x in (0, -1)):
+            lbl[lbl == i] = 0
+    # blended edge pixels and hairline gaps between shapes go to the nearest piece
+    n, comp = cv2.connectedComponents((lbl == 0).astype(np.uint8))
+    border = np.unique(np.concatenate([comp[0], comp[-1], comp[:, 0], comp[:, -1]]))
+    outside = np.isin(comp, border[border > 0])
+    loose = (lbl <= 0) & ~outside
+    if loose.any():
+        _, near = cv2.distanceTransformWithLabels(loose.astype(np.uint8), cv2.DIST_L2, 3,
+                                                  labelType=cv2.DIST_LABEL_PIXEL)
+        lut = np.zeros(near.max() + 1, np.int32)
+        lut[near[~loose]] = lbl[~loose]
+        lbl[loose] = lut[near[loose]]
+    lbl[lbl < 0] = 0
+    small = np.bincount(lbl.ravel()) < 12                # specks left by blending
+    small[0] = False
+    lbl[small[lbl]] = 0
+    return rgb, lbl
+
+
+def write_svg(path, lbl, colour, mm_per_px):
+    """Save the pieces as an SVG, one closed path per piece, sized in millimetres."""
+    h, w = lbl.shape
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w * mm_per_px:.2f}mm" height="{h * mm_per_px:.2f}mm" '
+           f'viewBox="0 0 {w} {h}">']
+    for i in sorted(colour):
+        cs, _ = cv2.findContours((lbl == i).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        d = ""
+        for c in cs:
+            c = cv2.approxPolyDP(c, 0.6, True).reshape(-1, 2)
+            if len(c) >= 3:
+                d += "M" + " L".join(f"{x + 0.5:.1f} {y + 0.5:.1f}" for x, y in c) + "Z "
+        fill = "#%02x%02x%02x" % tuple(int(v) for v in colour[i])
+        out.append(f'<path id="piece{i}" fill="{fill}" stroke="{fill}" stroke-width="0.8" fill-rule="evenodd" d="{d.strip()}"/>')
+    open(path, "w").write("\n".join(out + ["</svg>"]))
+
+
 class Cutter:
     """Flat end mill seen in cross-section: a strip of the cutter's width that
     comes straight down from one side until its end touches something."""
@@ -111,6 +192,7 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("-o", "--out", default="billet.mp4")
     ap.add_argument("--plan", help="write the build order as JSON")
+    ap.add_argument("--trace", metavar="SVG", help="save the pieces as an SVG to edit and feed back in, then stop")
     ap.add_argument("--diameter-mm", type=float, default=150, help="finished width of the picture")
     ap.add_argument("--cutter-mm", type=float, default=3.0, help="end mill diameter")
     ap.add_argument("--blank-mm", type=float, default=4.0, help="waste left round each piece on its blank")
@@ -123,10 +205,13 @@ def main():
     ap.add_argument("--fps", type=int, default=30)
     a = ap.parse_args()
 
-    src = P.load_image(a.image)
     side = a.sim
-    rgb0 = cv2.resize(src, (side, round(side * src.shape[0] / src.shape[1])), interpolation=cv2.INTER_AREA)
-    lbl0 = segment(rgb0, a.edge)
+    if a.image.lower().endswith(".svg"):
+        rgb0, lbl0 = svg_pieces(a.image, side)           # the shapes are the pieces
+    else:
+        src = P.load_image(a.image)
+        rgb0 = cv2.resize(src, (side, round(side * src.shape[0] / src.shape[1])), interpolation=cv2.INTER_AREA)
+        lbl0 = segment(rgb0, a.edge)                     # guess the pieces from colour steps
     ys, xs = np.nonzero(lbl0)
     ppm = (xs.max() - xs.min() + 1) / a.diameter_mm
     mm2 = 1 / ppm ** 2
@@ -139,6 +224,10 @@ def main():
     ids = [int(i) for i in np.unique(lbl) if i]
     mask = {i: lbl == i for i in ids}
     colour = {i: np.median(rgb[mask[i]], axis=0).astype(np.uint8) for i in ids}
+    if a.trace:
+        write_svg(a.trace, lbl[oy:oy + lbl0.shape[0], ox:ox + lbl0.shape[1]], colour, 1 / ppm)
+        print(f"{len(ids)} pieces written to {a.trace}")
+        return
     cen = {i: np.array([np.nonzero(mask[i])[1].mean(), np.nonzero(mask[i])[0].mean()]) for i in ids}
     k3 = np.ones((3, 3), np.uint8)
     grow = lambda m, px: cv2.dilate(m.astype(np.uint8), cv2.getStructuringElement(

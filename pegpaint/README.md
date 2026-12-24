@@ -118,7 +118,12 @@ cut away the waste, repeat.
 
     python3 billet.py --image pics/blossom.png -o billet.mp4 --plan billet.json
 
-It splits the picture into pieces, chooses a build order, and simulates each
+Give it an SVG and every filled shape is one piece (later shapes win where they
+overlap; a full-size background shape and outline-only shapes are ignored). Give
+it a bitmap and it guesses the pieces from colour steps; `--trace pieces.svg`
+saves that guess as an SVG to correct in a drawing program and feed back in.
+
+It takes the pieces, chooses a build order, and simulates each
 cut in cross-section with a flat end mill (`--cutter-mm`). A piece is flagged
 when the cutter cannot clear the waste round it or its mating face cannot be
 milled from one side. Pieces glued in the same round never touch. Outputs: the
