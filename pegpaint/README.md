@@ -130,3 +130,14 @@ milled from one side. Pieces glued in the same round never touch. Outputs: the
 mp4, `*_rounds.png` (a still per round), `*_pieces.png` (numbered pieces) and
 the JSON plan. Other knobs: `--diameter-mm`, `--blank-mm`, `--tolerance-mm2`,
 `--start centre|edge|N`, `--one-at-a-time`, `--edge` (piece-splitting sensitivity).
+
+## Shading and grain overlays for petal SVGs
+
+    python3 shade.py petals.svg -o shaded.svg --centre 650,570
+    python3 grain.py shaded.svg -o shaded_grain.svg --centre 650,570
+
+`shade.py` lays a darker, faded copy over each petal on the side facing the
+flower's heart (group `shading`). `grain.py` hatches each petal with one
+straight grain direction pointing away from the heart (group `grain`) and lists
+how far that straight grain strays from radial at each petal's extremes. Both
+leave the original shapes alone; don't feed their output to `billet.py`.
