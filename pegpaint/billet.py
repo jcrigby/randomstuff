@@ -271,12 +271,12 @@ def main():
         return cv2.connectedComponents(shape.astype(np.uint8))[0] == 2
 
     def find_split(i, target):
-        """Look for a straight cut through piece i that leaves a part which can go on now.
-        Prefers a cut after which the other part can follow straight away, then even halves."""
+        """Look for a straight cut through piece i such that one part can go on now and the
+        other straight after it. Of the cuts that work, the most even one is used."""
         ys, xs = np.nonzero(mask[i])
         least = max(25.0, 0.15 * len(xs) * mm2)
         best = None
-        for ang in np.linspace(0, math.pi, 8, endpoint=False):
+        for ang in np.linspace(0, math.pi, 12, endpoint=False):
             proj = (xs - cen[i][0]) * math.cos(ang) + (ys - cen[i][1]) * math.sin(ang)
             for q in (35, 50, 65):
                 side = np.zeros_like(body)
@@ -291,9 +291,8 @@ def main():
                     if waste + misfit > a.tolerance_mm2:
                         continue
                     w2, m2, _ = assess_shape(later, target | now, body | now)
-                    score = (w2 + m2 <= a.tolerance_mm2, small)
-                    if best is None or score > best[0]:
-                        best = (score, now, later)
+                    if w2 + m2 <= a.tolerance_mm2 and (best is None or small > best[0]):
+                        best = (small, now, later)
         return best
 
     def split(i, now, later):
@@ -311,6 +310,7 @@ def main():
         return j
 
     splits = 0
+    tried = set()                         # a piece is cut at most once, and only tried once
 
     def hollow(shape):
         """How far the shape is from having no notches: its convex hull's area minus its own, mm2.
@@ -332,14 +332,17 @@ def main():
         if scored[0][0] and done and not a.no_split and splits < 24:
             # nothing can go on as it is: try cutting one of the candidates in two
             cut = None
-            for s in sorted(scored, key=lambda s: s[3] + s[4])[:4]:
+            for s in sorted(scored, key=lambda s: s[3] + s[4]):
+                if s[2] in tried:
+                    continue
+                tried.add(s[2])
                 cut = find_split(s[2], target)
                 if cut:
                     old = names[s[2]]
                     j = split(s[2], cut[1], cut[2])
+                    tried.add(j)
                     splits += 1
-                    print(f"          split {old} into {names[s[2]]} and {names[j]}"
-                          + ("" if cut[0][0] else " (second part may need a further cut)"), flush=True)
+                    print(f"          split {old} into {names[s[2]]} and {names[j]}", flush=True)
                     break
             if cut:
                 continue
