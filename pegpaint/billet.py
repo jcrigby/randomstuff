@@ -87,6 +87,7 @@ def svg_pieces(path, width):
     rgb = draw(open(path, "rb").read())
     root = ET.parse(path).getroot()
     count = 0
+    names = {}
 
     def walk(el):
         nonlocal count
@@ -98,7 +99,8 @@ def svg_pieces(path, width):
             if "fill:none" in style.replace(" ", "") or el.get("fill") == "none":
                 el.set("style", "display:none")          # an outline only: not a piece
                 return
-            count += 1                                   # give the shape a colour that encodes its number
+            count += 1
+            names[count] = el.get("id") or str(count)    # give the shape a colour that encodes its number
             code = "#%06x" % (count * 37)
             el.set("style", f"fill:{code};stroke:none;opacity:1;fill-opacity:1;filter:none")
             el.set("shape-rendering", "crispEdges")
@@ -129,10 +131,10 @@ def svg_pieces(path, width):
     small = np.bincount(lbl.ravel()) < 12                # specks left by blending
     small[0] = False
     lbl[small[lbl]] = 0
-    return rgb, lbl
+    return rgb, lbl, names
 
 
-def write_svg(path, lbl, colour, mm_per_px):
+def write_svg(path, lbl, colour, mm_per_px, names):
     """Save the pieces as an SVG, one closed path per piece, sized in millimetres."""
     h, w = lbl.shape
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w * mm_per_px:.2f}mm" height="{h * mm_per_px:.2f}mm" '
@@ -145,7 +147,7 @@ def write_svg(path, lbl, colour, mm_per_px):
             if len(c) >= 3:
                 d += "M" + " L".join(f"{x + 0.5:.1f} {y + 0.5:.1f}" for x, y in c) + "Z "
         fill = "#%02x%02x%02x" % tuple(int(v) for v in colour[i])
-        out.append(f'<path id="piece{i}" fill="{fill}" stroke="{fill}" stroke-width="0.8" fill-rule="evenodd" d="{d.strip()}"/>')
+        out.append(f'<path id="{names[i]}" fill="{fill}" stroke="{fill}" stroke-width="0.8" fill-rule="evenodd" d="{d.strip()}"/>')
     open(path, "w").write("\n".join(out + ["</svg>"]))
 
 
@@ -200,6 +202,7 @@ def main():
     ap.add_argument("--tolerance-mm2", type=float, default=1.0, help="uncut waste allowed per piece")
     ap.add_argument("--edge", type=float, default=0.02, help="colour step that counts as a piece boundary")
     ap.add_argument("--start", default="centre", help="'centre', 'edge', or a piece number")
+    ap.add_argument("--no-split", action="store_true", help="never split a piece that breaks a rule")
     ap.add_argument("--one-at-a-time", action="store_true", help="glue a single piece per round")
     ap.add_argument("--sim", type=int, default=640, help="working resolution, px")
     ap.add_argument("--fps", type=int, default=30)
@@ -207,11 +210,12 @@ def main():
 
     side = a.sim
     if a.image.lower().endswith(".svg"):
-        rgb0, lbl0 = svg_pieces(a.image, side)           # the shapes are the pieces
+        rgb0, lbl0, names = svg_pieces(a.image, side)    # the shapes are the pieces
     else:
         src = P.load_image(a.image)
         rgb0 = cv2.resize(src, (side, round(side * src.shape[0] / src.shape[1])), interpolation=cv2.INTER_AREA)
         lbl0 = segment(rgb0, a.edge)                     # guess the pieces from colour steps
+        names = {int(i): f"piece{i}" for i in np.unique(lbl0) if i}
     ys, xs = np.nonzero(lbl0)
     ppm = (xs.max() - xs.min() + 1) / a.diameter_mm
     mm2 = 1 / ppm ** 2
@@ -225,7 +229,7 @@ def main():
     mask = {i: lbl == i for i in ids}
     colour = {i: np.median(rgb[mask[i]], axis=0).astype(np.uint8) for i in ids}
     if a.trace:
-        write_svg(a.trace, lbl[oy:oy + lbl0.shape[0], ox:ox + lbl0.shape[1]], colour, 1 / ppm)
+        write_svg(a.trace, lbl[oy:oy + lbl0.shape[0], ox:ox + lbl0.shape[1]], colour, 1 / ppm, names)
         print(f"{len(ids)} pieces written to {a.trace}")
         return
     cen = {i: np.array([np.nonzero(mask[i])[1].mean(), np.nonzero(mask[i])[0].mean()]) for i in ids}
@@ -250,15 +254,63 @@ def main():
     made = np.zeros((n, n), np.int32)     # which piece's wood each bit of it is
     done, rounds, info = [], [], {}
 
-    def assess(i, target):
-        """Uncut waste if piece i is added, and the best side to mill its mating face from."""
-        want = target | mask[i]
-        waste = tidy(~cutter.removed(want) & ~want & ~body).sum() * mm2
-        seat = body & blank[i] & ~mask[i]
+    def assess_shape(shape, target, on):
+        """Uncut waste if `shape` is added to the body `on`, and the best side to mill its mating face from."""
+        want = target | shape
+        waste = tidy(~cutter.removed(want) & ~want & ~on).sum() * mm2
+        seat = on & grow(shape, a.blank_mm * ppm) & ~shape
         best = (0.0, 0)
         if seat.any():
-            best = min((tidy(seat & ~cutter.removed_from(mask[i], k)).sum() * mm2, k) for k in range(a.angles))
+            best = min((tidy(seat & ~cutter.removed_from(shape, k)).sum() * mm2, k) for k in range(a.angles))
         return waste, best[0], best[1]
+
+    def assess(i, target):
+        return assess_shape(mask[i], target, body)
+
+    def one_part(shape):
+        return cv2.connectedComponents(shape.astype(np.uint8))[0] == 2
+
+    def find_split(i, target):
+        """Look for a straight cut through piece i that leaves a part which can go on now.
+        Prefers a cut after which the other part can follow straight away, then even halves."""
+        ys, xs = np.nonzero(mask[i])
+        least = max(25.0, 0.15 * len(xs) * mm2)
+        best = None
+        for ang in np.linspace(0, math.pi, 8, endpoint=False):
+            proj = (xs - cen[i][0]) * math.cos(ang) + (ys - cen[i][1]) * math.sin(ang)
+            for q in (35, 50, 65):
+                side = np.zeros_like(body)
+                side[ys, xs] = proj <= np.percentile(proj, q)
+                for now, later in ((side, mask[i] & ~side), (mask[i] & ~side, side)):
+                    small = min(now.sum(), later.sum()) * mm2
+                    if small < least or not (one_part(now) and one_part(later)):
+                        continue
+                    if not (grow(now, 1) & target).any():
+                        continue
+                    waste, misfit, _ = assess_shape(now, target, body)
+                    if waste + misfit > a.tolerance_mm2:
+                        continue
+                    w2, m2, _ = assess_shape(later, target | now, body | now)
+                    score = (w2 + m2 <= a.tolerance_mm2, small)
+                    if best is None or score > best[0]:
+                        best = (score, now, later)
+        return best
+
+    def split(i, now, later):
+        j = max(ids) + 1
+        lbl[later] = j
+        ids.append(j)
+        colour[j] = colour[i]
+        names[i], names[j] = names[i] + "a", names[i] + "b"
+        for k in (i, j):
+            mask[k] = lbl == k
+            cen[k] = np.array([np.nonzero(mask[k])[1].mean(), np.nonzero(mask[k])[0].mean()])
+            blank[k] = grow(mask[k], a.blank_mm * ppm)
+        for k in {i, j} | touch[i]:
+            touch[k] = set(int(t) for t in np.unique(lbl[grow(mask[k], 1)]) if t and t != k)
+        return j
+
+    splits = 0
 
     def hollow(shape):
         """How far the shape is from having no notches: its convex hull's area minus its own, mm2.
@@ -277,6 +329,20 @@ def main():
             waste, misfit, k = assess(i, target)
             scored.append((waste + misfit > a.tolerance_mm2, hollow(target | mask[i]), i, waste, misfit, k))
         scored.sort(key=lambda s: (s[0], s[1], np.linalg.norm(cen[s[2]] - origin)))
+        if scored[0][0] and done and not a.no_split and splits < 24:
+            # nothing can go on as it is: try cutting one of the candidates in two
+            cut = None
+            for s in sorted(scored, key=lambda s: s[3] + s[4])[:4]:
+                cut = find_split(s[2], target)
+                if cut:
+                    old = names[s[2]]
+                    j = split(s[2], cut[1], cut[2])
+                    splits += 1
+                    print(f"          split {old} into {names[s[2]]} and {names[j]}"
+                          + ("" if cut[0][0] else " (second part may need a further cut)"), flush=True)
+                    break
+            if cut:
+                continue
         chosen = []
         for bad, _, i, waste, misfit, k in scored:
             if chosen and (bad or a.one_at_a_time):
@@ -314,13 +380,13 @@ def main():
         rounds.append(dict(pieces=chosen, glued=glued, owner_glue=np.where(body, made, owner), state=made.copy()))
         body = kept
         done += chosen
-        msg = ", ".join(f"{i}" + ("!" if info[i]["flagged"] else "") for i in chosen)
+        msg = ", ".join(names[i] + ("!" if info[i]["flagged"] else "") for i in chosen)
         print(f"round {len(rounds):2d}: piece{'s' if len(chosen) > 1 else ''} {msg}", flush=True)
 
     wrong = ((made != lbl) & (flower | (made > 0))).sum() / flower.sum()
     flagged = [i for i in done if info[i]["flagged"]]
-    print(f"\n{len(ids)} pieces in {len(rounds)} glue rounds; {len(flagged)} pieces break a rule "
-          f"({', '.join(map(str, flagged)) or 'none'}); {wrong:.1%} of the picture ends up as the wrong piece")
+    print(f"\n{len(ids)} pieces ({splits} from splitting) in {len(rounds)} glue rounds; {len(flagged)} pieces break a rule "
+          f"({', '.join(names[i] for i in flagged) or 'none'}); {wrong:.1%} of the picture ends up as the wrong piece")
 
     # ---------------------------------------------------------------- pictures
     def paint(owner, glue=None):
@@ -368,10 +434,10 @@ def main():
     count = 0
     for r, rd in enumerate(rounds, 1):
         count += len(rd["pieces"])
-        names = ", ".join(map(str, rd["pieces"]))
+        label = ", ".join(names[i] for i in rd["pieces"])
         waste = rd["glued"] & ~np.isin(lbl, done[:count])
         hold(frame(paint(rd["owner_glue"] * rd["glued"], waste), f"round {r} of {len(rounds)}: glue",
-                   f"blank{'s' if len(rd['pieces']) > 1 else ''} for piece {names} glued on (hatched = waste)",
+                   f"blank{'s' if len(rd['pieces']) > 1 else ''} for {label} glued on (hatched = waste)",
                    rd["pieces"]), 0.8)
         cut = paint(rd["state"])
         hold(frame(cut, f"round {r} of {len(rounds)}: cut", f"cut back to the outline   {count} of {len(ids)} pieces"), 0.7)
@@ -393,17 +459,23 @@ def main():
         d.text((x, y), f"round {k + 1}", font=f_small, fill=(230, 230, 230))
     sheet.save(a.out.rsplit(".", 1)[0] + "_rounds.png")
 
+    common = names[ids[0]]
+    for i in ids:
+        while not names[i].startswith(common):
+            common = common[:-1]
+    write_svg(a.out.rsplit(".", 1)[0] + "_pieces.svg", lbl[oy:oy + lbl0.shape[0], ox:ox + lbl0.shape[1]],
+              colour, 1 / ppm, names)
     num = np.asarray(Image.fromarray(paint(lbl)[crop]))
     im = Image.fromarray(num)
     d = ImageDraw.Draw(im)
     for i in ids:
         p = cen[i] - np.array([crop[1].start, crop[0].start])
-        d.text(tuple(p - 8), str(i), font=f_small, fill=(120, 0, 0) if info[i]["flagged"] else (0, 0, 0))
+        d.text(tuple(p - 8), names[i][len(common):], font=f_small, fill=(120, 0, 0) if info[i]["flagged"] else (0, 0, 0))
     im.save(a.out.rsplit(".", 1)[0] + "_pieces.png")
 
     if a.plan:
         json.dump(dict(diameter_mm=a.diameter_mm, cutter_mm=a.cutter_mm, rounds=[
-            [dict(piece=i, colour="#%02x%02x%02x" % tuple(colour[i]), area_mm2=round(float(mask[i].sum() * mm2), 1),
+            [dict(piece=names[i], colour="#%02x%02x%02x" % tuple(colour[i]), area_mm2=round(float(mask[i].sum() * mm2), 1),
                   bring_on_from_deg=round(360.0 * info[i]["angle"] / a.angles, 1),
                   uncut_waste_mm2=round(float(info[i]["waste"]), 2), seat_misfit_mm2=round(float(info[i]["misfit"]), 2),
                   breaks_a_rule=info[i]["flagged"]) for i in rd["pieces"]] for rd in rounds]), open(a.plan, "w"), indent=1)
