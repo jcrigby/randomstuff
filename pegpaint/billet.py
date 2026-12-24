@@ -318,6 +318,12 @@ def main():
         pts = cv2.findNonZero(shape.astype(np.uint8))
         return round((cv2.contourArea(cv2.convexHull(pts)) - shape.sum()) * mm2 / 20)
 
+    def hemmed(i, target):
+        """Tenths of piece i's edge already touching the body. Pieces that are being closed
+        in go on first, before a neighbour turns their place into a pocket."""
+        edge = mask[i] & ~cv2.erode(mask[i].astype(np.uint8), k3).astype(bool)
+        return int(10 * (edge & grow(target, 1)).sum() / max(1, edge.sum()))
+
     while len(done) < len(ids):
         target = np.isin(lbl, done)
         todo = [i for i in ids if i not in done]
@@ -327,7 +333,8 @@ def main():
         scored = []
         for i in cands:
             waste, misfit, k = assess(i, target)
-            scored.append((waste + misfit > a.tolerance_mm2, hollow(target | mask[i]), i, waste, misfit, k))
+            scored.append((waste + misfit > a.tolerance_mm2, (-hemmed(i, target), hollow(target | mask[i])),
+                           i, waste, misfit, k))
         scored.sort(key=lambda s: (s[0], s[1], np.linalg.norm(cen[s[2]] - origin)))
         if scored[0][0] and done and not a.no_split and splits < 24:
             # nothing can go on as it is: try cutting one of the candidates in two
